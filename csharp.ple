@@ -1,0 +1,19 @@
+// Tenth language: C# via .NET NativeAOT, embedded into the exe.
+@export c int ple_add(int a, int b)
+
+@lang c
+int ple_add(int a, int b) { return a + b; }
+@end
+
+public static class Lib
+{
+    [UnmanagedCallersOnly(EntryPoint = "ple_cs_use")]
+    public static int PleCsUse(int a, int b) => Pletha.ple_add(a, b) * 2;
+}
+
+#include <cstdio>
+int main() {
+    printf("C#->C : (3 + 4) * 2 = %d\n", ple_cs_use(3, 4));
+    printf("inline csharp = %d\n", @csharp { 6 * 7 });
+    return 0;
+}

@@ -1,0 +1,38 @@
+// Mixed writing: foreign expressions inline inside another language.
+// No @export declarations needed for inline expressions.
+@export c int ple_add(int a, int b)
+
+@lang c
+int ple_add(int a, int b) { return a + b; }
+@end
+
+@lang python
+def ple_py_mixed():
+    # C++ expression inline inside Python
+    return @cpp int { ple_add(20, 22) } + 100
+@end
+
+@lang cpp
+#include <cstdio>
+#include <string>
+int main() {
+    // Python expression inline inside C++
+    PlethaIntList squares = @python list<int> { [i*i for i in range(1, 6)] };
+    std::printf("inline python:");
+    for (long long i = 0; i < squares.len; i++)
+        std::printf(" %lld", squares.items[i]);
+    std::printf("\n");
+
+    // JavaScript expression inline inside C++
+    int fib = @js int { (() => { let a=0,b=1; for(let i=0;i<15;i++){[a,b]=[b,a+b];} return a; })() };
+    std::printf("inline js fib(15) = %d\n", fib);
+
+    // Lua expression inline inside C++
+    std::string msg = @lua string { "hello from " .. "inline lua" };
+    std::printf("%s\n", msg.c_str());
+
+    std::printf("python block with inline cpp = %d\n",
+                @python int { ple_py_mixed() });
+    return 0;
+}
+@end

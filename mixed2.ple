@@ -1,0 +1,24 @@
+// Explicit and implicit styles mixed in one file:
+// - explicit @export + @lang block
+// - bare code (auto-detected language, auto-exported ple_*)
+// - inline foreign expression
+@export python string ple_greet(string name)
+
+@lang python
+def ple_greet(name):
+    return "Hello, " + name + "!"
+@end
+
+int ple_add(int a, int b) { return a + b; }
+
+const ple_fib = (n) => n < 2 ? n : ple_fib(n - 1) + ple_fib(n - 2);
+
+#include <cstdio>
+int main() {
+    printf("%s\n", ple_greet("world"));
+    printf("bare C add = %d\n", ple_add(20, 22));
+    printf("bare JS fib = %d\n", ple_fib(15));
+    printf("inline python no-type = %d\n", @python { 6 * 7 });
+    printf("inline lua = %s\n", @lua { "mixed " .. "styles" });
+    return 0;
+}

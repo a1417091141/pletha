@@ -1,0 +1,33 @@
+// Call chain across all languages: C++ -> Lua -> JS -> Python -> C
+@export c      int ple_c_base(int x)
+@export python int ple_py_step(int x)
+@export js     int ple_js_step(int x)
+@export lua    int ple_lua_step(int x)
+
+@lang c
+int ple_c_base(int x) { return x + 1; }
+@end
+
+@lang python
+def ple_py_step(x):
+    return ple_c_base(x) * 10        # Python -> C
+@end
+
+@lang js
+const ple_js_step = (x) => ple_py_step(x) + 100;   // JS -> Python
+@end
+
+@lang lua
+function ple_lua_step(x)
+  return ple_js_step(x) + 1000       -- Lua -> JS
+end
+@end
+
+@lang cpp
+#include <cstdio>
+int main() {
+    // ((1+1)*10 + 100) + 1000 = 1120
+    printf("C++ -> Lua -> JS -> Python -> C : %d\n", ple_lua_step(1));
+    return 0;
+}
+@end

@@ -1,0 +1,24 @@
+// Third-party dependencies for Rust (crates) and Go (modules).
+@depend rust itoa
+@depend go github.com/pkg/errors
+
+#[no_mangle]
+pub extern "C" fn ple_rust_itoa_len(n: i32) -> i32 {
+    let mut buf = itoa::Buffer::new();
+    buf.format(n).len() as i32
+}
+
+import "github.com/pkg/errors"
+
+//export ple_go_err_len
+func ple_go_err_len() C.int {
+    err := errors.New("pletha")
+    return C.int(len(err.Error()))
+}
+
+#include <cstdio>
+int main() {
+    printf("rust itoa len(12345) = %d\n", ple_rust_itoa_len(12345));
+    printf("go errors len = %d\n", ple_go_err_len());
+    return 0;
+}

@@ -1,0 +1,28 @@
+// Windows console program: C + JavaScript + C++ in one file.
+// Build: ./pletha demo-win.ple -o demo-win --target windows-x64 --release
+@export c  int    ple_add(int a, int b)
+@export js int    ple_fib(int n)
+@export js string ple_js_greet(string name)
+
+@lang c
+int ple_add(int a, int b) {
+    return a + b;
+}
+@end
+
+@lang js
+const ple_fib = (n) => n < 2 ? n : ple_fib(n - 1) + ple_fib(n - 2);
+const ple_js_greet = (name) => `Hello, ${name}! (from JavaScript)`;
+@end
+
+@lang cpp
+#include <iostream>
+
+int main() {
+    std::cout << "C          : 20 + 22   = " << ple_add(20, 22) << "\n";
+    std::cout << "JavaScript : fib(15)   = " << ple_fib(15) << "\n";
+    std::cout << ple_js_greet("Windows") << "\n";
+    std::cout << "Cross-compiled from Linux with pletha.\n";
+    return 0;
+}
+@end

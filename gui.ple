@@ -1,0 +1,126 @@
+// A GUI program in one .ple file:
+// C + Python + JavaScript provide the logic, C++ draws the window
+// with X11 + Cairo. Click the button to count; press q or Esc to quit.
+@depend c x11
+@depend c cairo
+
+@export c      int    ple_add(int a, int b)
+@export python string ple_message()
+@export js     int    ple_fib(int n)
+
+@lang c
+int ple_add(int a, int b) {
+    return a + b;
+}
+@end
+
+@lang python
+def ple_message():
+    return "Python 说：你好，GUI！"
+@end
+
+@lang js
+const ple_fib = (n) => n < 2 ? n : ple_fib(n - 1) + ple_fib(n - 2);
+@end
+
+@lang cpp
+#include <X11/Xlib.h>
+#include <X11/keysym.h>
+#include <cairo.h>
+#include <cairo-xlib.h>
+#include <cstdio>
+#include <string>
+
+static int clicks = 0;
+static const int W = 640, H = 400;
+static const int BX = 220, BY = 290, BW = 200, BH = 52;  // button rect
+
+static void draw(cairo_t* cr) {
+    // background
+    cairo_set_source_rgb(cr, 0.10, 0.12, 0.18);
+    cairo_paint(cr);
+
+    cairo_select_font_face(cr, "Noto Sans CJK SC",
+                           CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_set_font_size(cr, 30);
+    cairo_move_to(cr, 40, 64);
+    cairo_show_text(cr, "pletha GUI 程序");
+
+    cairo_select_font_face(cr, "Noto Sans CJK SC",
+                           CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 21);
+    cairo_set_source_rgb(cr, 0.85, 0.88, 0.95);
+
+    std::string line1 = "C 计算：20 + 22 = " + std::to_string(ple_add(20, 22));
+    cairo_move_to(cr, 40, 122);
+    cairo_show_text(cr, line1.c_str());
+
+    cairo_move_to(cr, 40, 162);
+    cairo_show_text(cr, ple_message());
+
+    std::string line3 = "JavaScript 计算：fib(15) = " + std::to_string(ple_fib(15));
+    cairo_move_to(cr, 40, 202);
+    cairo_show_text(cr, line3.c_str());
+
+    std::string line4 = "按钮点击次数：" + std::to_string(clicks);
+    cairo_move_to(cr, 40, 252);
+    cairo_show_text(cr, line4.c_str());
+
+    // button
+    cairo_set_source_rgb(cr, 0.20, 0.55, 0.95);
+    cairo_rectangle(cr, BX, BY, BW, BH);
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_set_font_size(cr, 22);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, "点我", &ext);
+    cairo_move_to(cr, BX + (BW - ext.width) / 2, BY + BH / 2 + ext.height / 2);
+    cairo_show_text(cr, "点我");
+}
+
+int main() {
+    Display* dpy = XOpenDisplay(nullptr);
+    if (!dpy) {
+        std::fprintf(stderr, "error: cannot open display (is DISPLAY set?)\n");
+        return 1;
+    }
+    int screen = DefaultScreen(dpy);
+    Window win = XCreateSimpleWindow(dpy, RootWindow(dpy, screen),
+                                     0, 0, W, H, 0,
+                                     BlackPixel(dpy, screen),
+                                     BlackPixel(dpy, screen));
+    XStoreName(dpy, win, "pletha GUI");
+    XSelectInput(dpy, win, ExposureMask | ButtonPressMask | KeyPressMask);
+    XMapWindow(dpy, win);
+
+    cairo_surface_t* surface = cairo_xlib_surface_create(
+        dpy, win, DefaultVisual(dpy, screen), W, H);
+    cairo_t* cr = cairo_create(surface);
+
+    bool running = true;
+    while (running) {
+        XEvent ev;
+        XNextEvent(dpy, &ev);
+        if (ev.type == Expose) {
+            draw(cr);
+            cairo_surface_flush(surface);
+        } else if (ev.type == ButtonPress) {
+            int x = ev.xbutton.x, y = ev.xbutton.y;
+            if (x >= BX && x < BX + BW && y >= BY && y < BY + BH) {
+                clicks++;
+                draw(cr);
+                cairo_surface_flush(surface);
+            }
+        } else if (ev.type == KeyPress) {
+            KeySym ks = XLookupKeysym(&ev.xkey, 0);
+            if (ks == XK_q || ks == XK_Escape) running = false;
+        }
+    }
+
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+    XCloseDisplay(dpy);
+    return 0;
+}
+@end

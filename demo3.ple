@@ -1,0 +1,35 @@
+// Dependencies are declared in the same file as the code.
+// pletha resolves them at compile time and records the exact
+// versions in demo3.lock.json.
+@depend c zlib
+@depend python requests>=2.0
+
+@export c      int    ple_crc(string text)
+@export python string ple_requests_version()
+
+@lang c
+#include <string.h>
+#include <zlib.h>
+
+int ple_crc(const char* text) {
+    return (int)crc32(0L, (const unsigned char*)text, strlen(text));
+}
+@end
+
+@lang python
+import requests
+
+def ple_requests_version():
+    return requests.__version__
+@end
+
+@lang cpp
+#include <iostream>
+
+int main() {
+    std::cout << "C + zlib   : crc32(\"hello\") = " << ple_crc("hello") << "\n";
+    std::cout << "Python     : requests version = " << ple_requests_version() << "\n";
+    std::cout << "Dependencies resolved, one program produced.\n";
+    return 0;
+}
+@end

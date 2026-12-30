@@ -1,0 +1,2199 @@
+#!/usr/bin/env python3
+"""pletha: a single-file polyglot compiler prototype.
+
+One .ple file, several languages, zero glue code:
+
+    @export c      int    ple_add(int a, int b)
+    @export python int    ple_square(int x)
+    @export python string ple_greet(string name)
+
+    @lang c
+    int ple_add(int a, int b) { return a + b; }
+    @end
+
+    @lang python
+    def ple_square(x):
+        return x * x
+
+    def ple_greet(name):
+        return "Hello, " + name + "!"
+    @end
+
+    @lang cpp
+    #include <iostream>
+    int main() {
+        // No extern "C" declarations, no Python C-API code:
+        // pletha generates all of that from the @export lines.
+        std::cout << ple_add(20, 22) << " " << ple_square(9) << "\n";
+        std::cout << ple_greet("world") << "\n";
+    }
+    @end
+
+How it works:
+  1. Split the file into per-language blocks.
+  2. Native blocks (c/cpp/asm) compile to object files with gcc/g++.
+  3. Python blocks are embedded into a generated C++ bridge that
+     starts CPython inside the final program and exposes each
+     @export-ed Python function as a plain C function.
+  4. Everything links into ONE executable.
+
+Usability details that matter:
+  - @export lines are the only interface definition; declarations
+    and type conversion (int/double/bool/string) are generated.
+  - #line directives map compiler errors back to .ple line numbers.
+  - --keep-generated DIR shows you every generated file (no magic).
+  - --run compiles and immediately runs the program.
+  - --release optimizes for size (-Os, LTO, gc-sections, strip)
+    and every build reports the final executable size.
+  - Dependencies are declared in the same file, one line each:
+        @depend c zlib            (pkg-config, or plain -lzlib)
+        @depend python requests>=2.0
+    They are resolved and checked at compile time, and the exact
+    resolved versions are written to <name>.lock.json.
+  - --target windows-x64 cross-compiles a Windows .exe from Linux
+    using Zig as the C/C++ cross toolchain (zig cc / zig c++).
+    C, C++ and JavaScript are supported for Windows; Python and
+    assembly blocks are not yet. --gui marks the .exe as a GUI
+    subsystem program (no console window).
+"""
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import shutil
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+VERSION = "0.21.2"
+
+NATIVE_LANGUAGES = {
+    "c": (".c", ["gcc", "-c"]),
+    "cpp": (".cpp", ["g++", "-c"]),
+    "c++": (".cpp", ["g++", "-c"]),
+    "asm": (".s", ["gcc", "-c"]),
+    "s": (".s", ["gcc", "-c"]),
+}
+PYTHON_LANGUAGES = {"python", "py"}
+JS_LANGUAGES = {"js", "javascript"}
+LUA_LANGUAGES = {"lua"}
+ZIG_LANGUAGES = {"zig"}
+RUST_LANGUAGES = {"rust", "rs"}
+GO_LANGUAGES = {"go"}
+CSHARP_LANGUAGES = {"csharp", "c#", "cs"}
+TOOLCHAIN_LANGUAGES = (ZIG_LANGUAGES | RUST_LANGUAGES | GO_LANGUAGES
+                       | CSHARP_LANGUAGES)
+SCRIPT_LANGUAGES = PYTHON_LANGUAGES | JS_LANGUAGES | LUA_LANGUAGES
+ALL_LANGUAGES = (set(NATIVE_LANGUAGES) | SCRIPT_LANGUAGES
+                 | TOOLCHAIN_LANGUAGES)
+
+# ple type -> C type used at the language boundary
+C_TYPES = {
+    "int": "int",
+    "double": "double",
+    "bool": "int",
+    "string": "const char*",
+    "void": "void",
+    "list<int>": "PlethaIntList",
+    "list<double>": "PlethaDoubleList",
+    "list<string>": "PlethaStringList",
+}
+LIST_ELEM = {"list<int>": "int", "list<double>": "double",
+             "list<string>": "string"}
+
+# Shared C ABI for list types, injected into native blocks and bridges.
+# In C/C++ a list is {len, items}; helpers build one from a C array.
+PLETHA_LIST_TYPES = """
+typedef struct { long long len; long long* items; } PlethaIntList;
+typedef struct { long long len; double* items; } PlethaDoubleList;
+typedef struct { long long len; const char** items; } PlethaStringList;
+static inline PlethaIntList pletha_int_list(long long n, long long* a) {
+    PlethaIntList v; v.len = n; v.items = a; return v; }
+static inline PlethaDoubleList pletha_double_list(long long n, double* a) {
+    PlethaDoubleList v; v.len = n; v.items = a; return v; }
+static inline PlethaStringList pletha_string_list(long long n,
+                                                  const char** a) {
+    PlethaStringList v; v.len = n; v.items = a; return v; }
+"""
+
+
+EXPORT_RE = re.compile(
+    r"^@export\s+(?P<lang>\S+)\s+(?P<ret>\S+)\s+(?P<name>\w+)\s*\((?P<params>[^)]*)\)\s*;?$"
+)
+
+
+@dataclass
+class Export:
+    lang: str
+    ret: str
+    name: str
+    params: list[tuple[str, str]]  # (type, name)
+
+
+@dataclass
+class Depend:
+    lang: str
+    spec: str  # e.g. "zlib" for C, "requests>=2.0" for Python
+
+
+@dataclass
+class Block:
+    lang: str
+    start_line: int  # 1-based line of the first code line in the .ple file
+    lines: list[str] = field(default_factory=list)
+
+    @property
+    def code(self) -> str:
+        return "\n".join(self.lines) + "\n"
+
+
+def parse_params(raw: str, lineno: int) -> list[tuple[str, str]]:
+    raw = raw.strip()
+    if not raw or raw == "void":
+        return []
+    params = []
+    for part in raw.split(","):
+        bits = part.strip().split()
+        if len(bits) != 2 or bits[0] not in C_TYPES or bits[0] == "void":
+            sys.exit(f"error: line {lineno}: bad parameter '{part.strip()}' "
+                     f"(expected e.g. 'int x'; types: {', '.join(C_TYPES)})")
+        params.append((bits[0], bits[1]))
+    return params
+
+
+def parse(text: str) -> tuple[list[Export], list[Block], list[Depend]]:
+    exports: list[Export] = []
+    blocks: list[Block] = []
+    depends: list[Depend] = []
+    current: Block | None = None
+    bare: list[tuple[int, str]] = []  # code outside @lang: auto-detect
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if current is not None:
+            if stripped == "@end":
+                blocks.append(current)
+                current = None
+            else:
+                current.lines.append(line)
+            continue
+        if stripped.startswith("@lang "):
+            lang = stripped[len("@lang "):].strip().lower()
+            if lang not in ALL_LANGUAGES:
+                sys.exit(f"error: line {lineno}: unsupported language '{lang}' "
+                         f"(supported: {', '.join(sorted(ALL_LANGUAGES))})")
+            current = Block(lang=lang, start_line=lineno + 1)
+        elif stripped.startswith("@export"):
+            m = EXPORT_RE.match(stripped)
+            if not m:
+                sys.exit(f"error: line {lineno}: bad @export, expected "
+                         f"'@export <lang> <type> <name>(<type> <arg>, ...)'")
+            lang = m.group("lang").lower()
+            ret = m.group("ret")
+            if lang not in ALL_LANGUAGES:
+                sys.exit(f"error: line {lineno}: unsupported language '{lang}'")
+            if ret not in C_TYPES:
+                sys.exit(f"error: line {lineno}: unsupported return type '{ret}' "
+                         f"(types: {', '.join(C_TYPES)})")
+            exports.append(Export(lang, ret, m.group("name"),
+                                  parse_params(m.group("params"), lineno)))
+        elif stripped.startswith("@depend"):
+            bits = stripped.split()
+            if len(bits) != 3:
+                sys.exit(f"error: line {lineno}: bad @depend, expected "
+                         f"'@depend <lang> <package>'")
+            lang = bits[1].lower()
+            if lang not in ALL_LANGUAGES:
+                sys.exit(f"error: line {lineno}: unsupported language '{lang}'")
+            depends.append(Depend(lang, bits[2]))
+        elif stripped == "@end":
+            sys.exit(f"error: line {lineno}: @end without @lang")
+        elif stripped:
+            bare.append((lineno, line))
+
+    if current is not None:
+        sys.exit(f"error: unclosed @lang {current.lang} block, missing @end")
+    if bare:
+        blocks.extend(detect_bare_blocks(bare))
+    if not blocks:
+        sys.exit("error: no code found")
+    exports, blocks = expand_inline(exports, blocks)
+    exports = auto_export(exports, blocks)
+    return exports, blocks, depends
+
+
+def detect_line_lang(line: str) -> str | None:
+    """Strong-signal language guess for one line, or None if ambiguous."""
+    s = line.strip()
+    if re.match(r"\.(globl|text|section)\b", s) or \
+            re.match(r"(mov|add|sub|imul|push|pop|ret|call)\s+%", s) or \
+            re.match(r"^\w+:\s*$", s):
+        return "asm"
+    if re.match(r"def\s+\w+\s*\(.*\)\s*:", s) or \
+            re.match(r"(import|from)\s+\w+", s) or \
+            re.match(r"class\s+\w+.*:\s*$", s) or \
+            re.search(r"\b(elif|None|True|False|lambda)\b", s):
+        return "python"
+    if re.search(r"\b(const|let|var)\s+\w+\s*=.*=>", s) or \
+            re.search(r"\bconsole\.\w+\s*\(", s) or "===" in s:
+        return "js"
+    if re.match(r"function\s+\w+\s*\([^)]*\)\s*$", s) or \
+            re.match(r"local\s+\w+", s) or \
+            re.search(r"\bthen\b.*$", s) and ".." in s or \
+            s == "end":
+        return "lua"
+    if "UnmanagedCallersOnly" in s or "using System" in s or \
+            "Console." in s or \
+            re.match(r"public\s+(static\s+)?(class|int|void|double|bool)\b", s):
+        return "csharp"
+    if "#[no_mangle]" in s or 'extern "C" fn' in s or \
+            re.match(r"(pub\s+)?fn\s+\w+\s*\([^)]*\)\s*->", s) or \
+            re.search(r":\s*(i32|i64|f64|bool|usize)\b.*->", s):
+        return "rust"
+    if re.match(r'import\s+(\w+\s+)?"[\w./-]+"', s) or \
+            s.startswith("//export") or \
+            re.match(r"func\s+\w+\s*\([^)]*C\.(int|double|char)", s) or \
+            re.match(r"func\s+ple_\w+\s*\(", s):
+        return "go"
+    if re.match(r"(export|pub)\s+fn\s+\w+", s) or \
+            re.search(r":\s*(i32|i64|u32|u64|f64|usize|bool)\b", s) or \
+            "@import(" in s:
+        return "zig"
+    if "std::" in s or re.match(r"#include\s*<(iostream|vector|string|"
+                                r"cstdio|cstdlib|cstring|memory|algorithm)>", s) or \
+            re.search(r"\bnamespace\s+\w+", s):
+        return "cpp"
+    if re.match(r"#include\s*<\w+\.h>", s) or \
+            re.match(r"(int|void|double|float|char|long|unsigned)\s+\w+\s*\(", s) or \
+            re.search(r"\bprintf\s*\(", s):
+        return "c"
+    return None
+
+
+def detect_bare_blocks(bare: list[tuple[int, str]]) -> list[Block]:
+    """Split code written without @lang markers into language blocks.
+
+    A new block starts when a line strongly signals a different
+    language and the current chunk is syntactically complete
+    (balanced braces, no pending Python body, balanced Lua end)."""
+    blocks: list[Block] = []
+    cur_lang: str | None = None
+    cur_lines: list[str] = []
+    cur_start = bare[0][0]
+    brace_depth = 0
+    lua_depth = 0
+    py_pending = False
+
+    def flush():
+        nonlocal cur_lines
+        if cur_lang and any(l.strip() for l in cur_lines):
+            blocks.append(Block(lang=cur_lang, start_line=cur_start,
+                                lines=cur_lines))
+        cur_lines = []
+
+    for lineno, line in bare:
+        s = line.strip()
+        guess = detect_line_lang(line) if s else None
+        complete = (brace_depth <= 0 and lua_depth <= 0 and not py_pending
+                    and not line[:1].isspace())
+        if guess and cur_lang and guess != cur_lang and complete:
+            # C chunk that turns out to be C++: just upgrade it.
+            if {guess, cur_lang} == {"c", "cpp"}:
+                cur_lang = "cpp"
+            else:
+                flush()
+                cur_lang, cur_start = guess, lineno
+                brace_depth = lua_depth = 0
+        elif guess and not cur_lang:
+            cur_lang, cur_start = guess, lineno
+        if not cur_lang:
+            if s and not s.startswith(("//", "#")):
+                sys.exit(f"error: line {lineno}: cannot auto-detect "
+                         f"language; wrap it in @lang ... @end")
+            continue
+        cur_lines.append(line)
+        brace_depth += s.count("{") - s.count("}")
+        if cur_lang == "lua":
+            lua_depth += len(re.findall(
+                r"\b(function|if|for|while|do)\b", s))
+            lua_depth -= len(re.findall(r"\bend\b", s))
+        py_pending = bool(re.match(r"(def|class|if|elif|else|for|while|"
+                                   r"try|except|with)\b.*:\s*$", s))
+    flush()
+    return blocks
+
+
+def _infer_script_ret(body: str) -> str:
+    m = re.search(r"return\s+(.+)", body)
+    if not m:
+        return "int"
+    expr = m.group(1)
+    if expr.startswith("[") or "for " in expr and "[" in expr:
+        return "list<int>"
+    if re.search(r'["\']', expr) and ("+" in expr or ".." in expr
+                                      or expr[0] in "\"'"):
+        return "string"
+    if re.search(r"\d+\.\d+", expr):
+        return "double"
+    return "int"
+
+
+def auto_export(exports: list[Export], blocks: list[Block]) -> list[Export]:
+    """ple_* functions are exported automatically; no @export needed.
+
+    Native signatures carry exact types. Script functions default to
+    int parameters, with the return type inferred from the return
+    expression; write an explicit @export to override."""
+    known = {e.name for e in exports}
+    rev = {"int": "int", "double": "double", "bool": "bool",
+           "void": "void", "const char*": "string",
+           "PlethaIntList": "list<int>",
+           "PlethaDoubleList": "list<double>",
+           "PlethaStringList": "list<string>"}
+    for block in blocks:
+        code = block.code
+        found: list[Export] = []
+        if block.lang in ("c", "cpp", "c++"):
+            for m in re.finditer(
+                    r"^(int|double|bool|void|const char\*|PlethaIntList|"
+                    r"PlethaDoubleList|PlethaStringList)\s+(ple_\w+)\s*"
+                    r"\(([^)]*)\)\s*\{", code, re.M):
+                params = []
+                raw = m.group(3).strip()
+                if raw and raw != "void":
+                    for part in raw.split(","):
+                        bits = part.strip().rsplit(None, 1)
+                        if len(bits) == 2 and bits[0] in rev:
+                            params.append((rev[bits[0]], bits[1]))
+                found.append(Export(block.lang, rev[m.group(1)],
+                                    m.group(2), params))
+        elif block.lang in PYTHON_LANGUAGES:
+            for m in re.finditer(r"^def\s+(ple_\w+)\s*\(([^)]*)\)\s*:",
+                                 code, re.M):
+                params = [( "int", a.strip().split("=")[0].strip())
+                          for a in m.group(2).split(",") if a.strip()]
+                body = code[m.end():m.end() + 400]
+                found.append(Export("python", _infer_script_ret(body),
+                                    m.group(1), params))
+        elif block.lang in JS_LANGUAGES:
+            for m in re.finditer(
+                    r"(?:const|let|var)\s+(ple_\w+)\s*=\s*"
+                    r"\(([^)]*)\)\s*=>\s*([^;]+);", code):
+                params = [("int", a.strip())
+                          for a in m.group(2).split(",") if a.strip()]
+                found.append(Export(
+                    "js", _infer_script_ret("return " + m.group(3)),
+                    m.group(1), params))
+        elif block.lang in ZIG_LANGUAGES:
+            zrev = {v: k for k, v in ZIG_TYPES.items()}
+            for m in re.finditer(
+                    r"export\s+fn\s+(ple_\w+)\s*\(([^)]*)\)\s*"
+                    r"(i32|f64|bool|void|\[\*:0\]const u8|PlethaIntList|"
+                    r"PlethaDoubleList|PlethaStringList)\s*\{", code):
+                params = []
+                raw = m.group(2).strip()
+                if raw:
+                    for part in raw.split(","):
+                        bits = part.strip().split(":")
+                        if len(bits) == 2 and bits[1].strip() in zrev:
+                            params.append((zrev[bits[1].strip()],
+                                           bits[0].strip()))
+                found.append(Export("zig", zrev[m.group(3)],
+                                    m.group(1), params))
+        elif block.lang in RUST_LANGUAGES:
+            rrev = {v: k for k, v in RUST_TYPES.items()}
+            for m in re.finditer(
+                    r"fn\s+(ple_\w+)\s*\(([^)]*)\)\s*(?:->\s*"
+                    r"(i32|f64|bool|\(\)|PlethaIntList|PlethaDoubleList|"
+                    r"PlethaStringList|\*const std::os::raw::c_char))?\s*\{",
+                    code):
+                params = []
+                raw = m.group(2).strip()
+                if raw:
+                    for part in raw.split(","):
+                        bits = part.strip().split(":")
+                        if len(bits) == 2 and bits[1].strip() in rrev:
+                            params.append((rrev[bits[1].strip()],
+                                           bits[0].strip()))
+                found.append(Export("rust", rrev.get(m.group(3) or "()",
+                                                     "void"),
+                                    m.group(1), params))
+        elif block.lang in CSHARP_LANGUAGES:
+            crev = {"int": "int", "double": "double", "bool": "bool",
+                    "void": "void", "IntPtr": "string",
+                    "PlethaIntList": "list<int>",
+                    "PlethaDoubleList": "list<double>",
+                    "PlethaStringList": "list<string>"}
+            for m in re.finditer(
+                    r'UnmanagedCallersOnly\(EntryPoint\s*=\s*"(ple_\w+)"\)'
+                    r'\]\s*public\s+static\s+(\w+)\s+\w+\s*'
+                    r'\(([^)]*)\)', code):
+                params = []
+                raw = m.group(3).strip()
+                if raw:
+                    for part in raw.split(","):
+                        bits = part.strip().rsplit(None, 1)
+                        if len(bits) == 2 and bits[0] in crev:
+                            params.append((crev[bits[0]], bits[1]))
+                found.append(Export("csharp", crev.get(m.group(2), "int"),
+                                    m.group(1), params))
+        elif block.lang in GO_LANGUAGES:
+            grev = {"C.int": "int", "C.double": "double",
+                    "*C.char": "string"}
+            for m in re.finditer(
+                    r"//export\s+(ple_\w+)\s*\nfunc\s+\1\s*"
+                    r"\(([^)]*)\)\s*(C\.int|C\.double|\*C\.char)?\s*\{",
+                    code):
+                params = []
+                raw = m.group(2).strip()
+                if raw:
+                    pending: list[str] = []
+                    for part in raw.split(","):
+                        bits = part.strip().rsplit(None, 1)
+                        if len(bits) == 2 and bits[1] in grev:
+                            for nm in pending + bits[0].split():
+                                params.append((grev[bits[1]], nm))
+                            pending = []
+                        elif part.strip():
+                            pending.append(part.strip())
+                found.append(Export("go", grev.get(m.group(3), "void"),
+                                    m.group(1), params))
+        elif block.lang in LUA_LANGUAGES:
+            for m in re.finditer(
+                    r"function\s+(ple_\w+)\s*\(([^)]*)\)(.*?)\bend\b",
+                    code, re.S):
+                params = [("int", a.strip())
+                          for a in m.group(2).split(",") if a.strip()]
+                found.append(Export("lua", _infer_script_ret(m.group(3)),
+                                    m.group(1), params))
+        for exp in found:
+            if exp.name not in known:
+                exports.append(exp)
+                known.add(exp.name)
+    return exports
+
+
+INLINE_RE = re.compile(
+    r"@(python|py|js|javascript|lua|c|cpp|c\+\+|zig|rust|rs|go|csharp|c#|cs)"
+    r"(?:\s+(int|double|bool|string|list<int>|list<double>|"
+    r"list<string>))?\s*\{")
+
+
+def expand_inline(exports, blocks):
+    """Inline foreign expressions inside a block, e.g. in C++:
+
+        auto xs = @python list<int> { [i*i for i in range(5)] };
+
+    Each inline expression becomes a generated export function in its
+    own language; the use site is replaced by a call to it. Inline
+    expressions cannot capture local variables (use @export functions
+    with parameters for that)."""
+    counter = 0
+    extra_blocks: list[Block] = []
+    for block in blocks:
+        if block.lang in ("asm", "s"):
+            continue
+        new_lines = []
+        for line in block.lines:
+            while True:
+                m = INLINE_RE.search(line)
+                if not m:
+                    break
+                # find matching closing brace (string-aware enough)
+                depth, i, quote = 0, m.end() - 1, None
+                while i < len(line):
+                    ch = line[i]
+                    if quote:
+                        if ch == quote and line[i - 1] != "\\":
+                            quote = None
+                    elif ch in "\"'`":
+                        quote = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    i += 1
+                if depth != 0:
+                    sys.exit(f"error: line {block.start_line}: unclosed "
+                             f"inline @{m.group(1)} expression")
+                expr = line[m.end():i].strip()
+                lang = {"py": "python", "javascript": "js",
+                        "c++": "cpp"}.get(m.group(1), m.group(1))
+                ret = m.group(2) or _infer_script_ret("return " + expr)
+                counter += 1
+                name = f"pletha_inline_{counter}"
+                exports.append(Export(lang, ret, name, []))
+                if lang == "python":
+                    code = f"def {name}():\n    return ({expr})"
+                elif lang == "js":
+                    code = f"const {name} = () => ({expr});"
+                elif lang == "lua":
+                    code = f"function {name}() return ({expr}) end"
+                elif lang in ("csharp", "c#", "cs"):
+                    lang = "csharp"
+                    code = ("public static class PlethaInline"
+                            f"{counter} {{ [UnmanagedCallersOnly("
+                            f'EntryPoint = "{name}")] public static '
+                            f"{CSHARP_TYPES[ret]} Run() => ({expr}); }}")
+                elif lang in ("rust", "rs"):
+                    lang = "rust"
+                    code = (f"#[no_mangle] pub extern \"C\" fn {name}() "
+                            f"-> {RUST_TYPES[ret]} {{ ({expr}) }}")
+                elif lang == "go":
+                    got = {"int": "C.int", "double": "C.double",
+                           "bool": "C.int", "string": "*C.char"}.get(
+                               ret, "C.int")
+                    code = (f"//export {name}\nfunc {name}() {got} "
+                            f"{{ return {got}({expr}) }}")
+                elif lang == "zig":
+                    code = (f"export fn {name}() {ZIG_TYPES[ret]} "
+                            f"{{ return ({expr}); }}")
+                else:  # c / cpp: expression in C syntax
+                    code = (f"{C_TYPES[ret]} {name}() "
+                            f"{{ return ({expr}); }}")
+                extra_blocks.append(Block(lang=lang,
+                                          start_line=block.start_line,
+                                          lines=[code]))
+                line = line[:m.start()] + f"{name}()" + line[i + 1:]
+            new_lines.append(line)
+        block.lines = new_lines
+    return exports, blocks + extra_blocks
+
+
+def c_declaration(exp: Export) -> str:
+    params = ", ".join(f"{C_TYPES[t]} {n}" for t, n in exp.params) or "void"
+    return f"{C_TYPES[exp.ret]} {exp.name}({params});"
+
+
+CSHARP_TYPES = {"int": "int", "double": "double", "bool": "int",
+                "string": "IntPtr", "void": "void",
+                "list<int>": "PlethaIntList",
+                "list<double>": "PlethaDoubleList",
+                "list<string>": "PlethaStringList"}
+RUST_TYPES = {"int": "i32", "double": "f64", "bool": "bool",
+              "string": "*const std::os::raw::c_char", "void": "()",
+              "list<int>": "PlethaIntList",
+              "list<double>": "PlethaDoubleList",
+              "list<string>": "PlethaStringList"}
+ZIG_TYPES = {"int": "i32", "double": "f64", "bool": "bool",
+             "string": "[*:0]const u8", "void": "void",
+             "list<int>": "PlethaIntList", "list<double>": "PlethaDoubleList",
+             "list<string>": "PlethaStringList"}
+
+
+def declarations_for(exports: list[Export], lang: str) -> str:
+    """Declarations injected at the top of a native block (zero glue)."""
+    if lang in CSHARP_LANGUAGES:
+        decls = ["using System;",
+                 "using System.Runtime.InteropServices;",
+                 "[StructLayout(LayoutKind.Sequential)] public struct "
+                 "PlethaIntList { public long len; public IntPtr items; }",
+                 "[StructLayout(LayoutKind.Sequential)] public struct "
+                 "PlethaDoubleList { public long len; public IntPtr items; }",
+                 "[StructLayout(LayoutKind.Sequential)] public struct "
+                 "PlethaStringList { public long len; public IntPtr items; }",
+                 "public static class Pletha {",
+                 "    static Pletha() { NativeLibrary.SetDllImportResolver("
+                 "typeof(Pletha).Assembly, (name, asm, path) => "
+                 "name == \"__Internal\" ? "
+                 "NativeLibrary.GetMainProgramHandle() : IntPtr.Zero); }"]
+        for e in exports:
+            if e.lang in CSHARP_LANGUAGES:
+                continue
+            params = ", ".join(f"{CSHARP_TYPES[ty]} {nm}"
+                               for ty, nm in e.params)
+            decls.append(f'    [DllImport("__Internal", '
+                         f'EntryPoint = "{e.name}")]')
+            decls.append(f"    public static extern "
+                         f"{CSHARP_TYPES[e.ret]} {e.name}({params});")
+        decls.append("}")
+        return "\n".join(decls) + "\n"
+    if lang in RUST_LANGUAGES:
+        decls = ["#![allow(dead_code, unused_parens)]",
+                 "#[repr(C)] pub struct PlethaIntList { pub len: i64, "
+                 "pub items: *mut i64 }",
+                 "#[repr(C)] pub struct PlethaDoubleList { pub len: i64, "
+                 "pub items: *mut f64 }",
+                 "#[repr(C)] pub struct PlethaStringList { pub len: i64, "
+                 "pub items: *mut *const std::os::raw::c_char }",
+                 "extern \"C\" {"]
+        for e in exports:
+            if e.lang in RUST_LANGUAGES:
+                continue
+            params = ", ".join(f"{nm}: {RUST_TYPES[ty]}"
+                               for ty, nm in e.params)
+            decls.append(f"    fn {e.name}({params}) -> "
+                         f"{RUST_TYPES[e.ret]};")
+        decls.append("}")
+        return "\n".join(decls) + "\n"
+    if lang in ZIG_LANGUAGES:
+        decls = ["const PlethaIntList = extern struct { len: i64, "
+                 "items: [*]i64 };",
+                 "const PlethaDoubleList = extern struct { len: i64, "
+                 "items: [*]f64 };",
+                 "const PlethaStringList = extern struct { len: i64, "
+                 "items: [*][*:0]const u8 };"]
+        for e in exports:
+            if e.lang in ZIG_LANGUAGES:
+                continue
+            params = ", ".join(f"{nm}: {ZIG_TYPES[ty]}"
+                               for ty, nm in e.params)
+            decls.append(f"extern fn {e.name}({params}) "
+                         f"{ZIG_TYPES[e.ret]};")
+        return "\n".join(decls) + "\n"
+    if not exports or lang in ("asm", "s"):
+        return ""
+    decls = "\n".join(c_declaration(e) for e in exports)
+    if lang in ("cpp", "c++"):
+        return PLETHA_LIST_TYPES + f'extern "C" {{\n{decls}\n}}\n'
+    return PLETHA_LIST_TYPES + decls + "\n"
+
+
+def python_bridge(exports: list[Export], python_code: str) -> str:
+    """Generate the C++ bridge that embeds CPython into the program."""
+    wrappers = []
+    for exp in exports:
+        if exp.lang not in PYTHON_LANGUAGES:
+            continue
+        params = ", ".join(f"{C_TYPES[t]} {n}" for t, n in exp.params)
+        arg_exprs = []
+        for t, n in exp.params:
+            if t == "int" or t == "bool":
+                arg_exprs.append(f"PyLong_FromLong({n})")
+            elif t == "double":
+                arg_exprs.append(f"PyFloat_FromDouble({n})")
+            elif t == "string":
+                arg_exprs.append(f"PyUnicode_FromString({n} ? {n} : \"\")")
+            elif t in LIST_ELEM:
+                arg_exprs.append(
+                    f"pletha_py_from_{LIST_ELEM[t]}_list({n})")
+        build_args = (
+            f"PyObject* args = PyTuple_Pack({len(arg_exprs)}"
+            + (", " + ", ".join(arg_exprs) if arg_exprs else "")
+            + ");"
+        )
+        default = {"int": "0", "bool": "0", "double": "0.0",
+                   "string": '""', "void": "",
+                   "list<int>": "{0, nullptr}",
+                   "list<double>": "{0, nullptr}",
+                   "list<string>": "{0, nullptr}"}[exp.ret]
+        fail = f"return {default};" if exp.ret != "void" else "return;"
+        if exp.ret == "int" or exp.ret == "bool":
+            convert = "int out = (int)PyLong_AsLong(result);"
+            ret = "return out;"
+        elif exp.ret == "double":
+            convert = "double out = PyFloat_AsDouble(result);"
+            ret = "return out;"
+        elif exp.ret == "string":
+            convert = ("static thread_local std::string buf;\n"
+                       "    const char* s = PyUnicode_AsUTF8(result);\n"
+                       "    buf = s ? s : \"\";")
+            ret = "return buf.c_str();"
+        elif exp.ret in LIST_ELEM:
+            convert = (f"{C_TYPES[exp.ret]} out = "
+                       f"pletha_py_to_{LIST_ELEM[exp.ret]}_list(result);")
+            ret = "return out;"
+        else:
+            convert = ""
+            ret = "return;"
+        wrappers.append(f"""
+extern "C" {C_TYPES[exp.ret]} {exp.name}({params}) {{
+    if (!pletha_ensure_python()) {fail}
+    PyObject* fn = PyObject_GetAttrString(pletha_module, "{exp.name}");
+    if (!fn) {{ PyErr_Print(); {fail} }}
+    {build_args}
+    PyObject* result = PyObject_CallObject(fn, args);
+    Py_DECREF(args);
+    Py_DECREF(fn);
+    if (!result) {{ PyErr_Print(); {fail} }}
+    {convert}
+    Py_DECREF(result);
+    {ret}
+}}""")
+
+    # Reverse direction: Python code can call native/JS exports too.
+    # Each non-Python export becomes a builtin in the Python module.
+    callbacks = []
+    registrations = []
+    fmt = {"int": "i", "bool": "p", "double": "d", "string": "s",
+           "list<int>": "O", "list<double>": "O", "list<string>": "O"}
+    for exp in exports:
+        if exp.lang in PYTHON_LANGUAGES:
+            continue
+        decls = "\n".join(
+            f"    PyObject* {nm}_obj;" if ty in LIST_ELEM
+            else f"    {C_TYPES[ty]} {nm};" for ty, nm in exp.params)
+        parse = ""
+        if exp.params:
+            format_str = "".join(fmt[ty] for ty, _ in exp.params)
+            addrs = ", ".join(
+                f"&{nm}_obj" if ty in LIST_ELEM else f"&{nm}"
+                for ty, nm in exp.params)
+            parse = (f'    if (!PyArg_ParseTuple(args, "{format_str}", '
+                     f'{addrs})) return nullptr;')
+        converts = "\n".join(
+            f"    {C_TYPES[ty]} {nm} = "
+            f"pletha_py_to_{LIST_ELEM[ty]}_list({nm}_obj);"
+            for ty, nm in exp.params if ty in LIST_ELEM)
+        call_args = ", ".join(nm for _, nm in exp.params)
+        if exp.ret == "void":
+            body = f"    {exp.name}({call_args});\n    Py_RETURN_NONE;"
+        elif exp.ret in ("int", "bool"):
+            body = f"    return PyLong_FromLong({exp.name}({call_args}));"
+        elif exp.ret == "double":
+            body = f"    return PyFloat_FromDouble({exp.name}({call_args}));"
+        elif exp.ret in LIST_ELEM:
+            body = (f"    return pletha_py_from_{LIST_ELEM[exp.ret]}_list("
+                    f"{exp.name}({call_args}));")
+        else:
+            body = (f"    const char* r = {exp.name}({call_args});\n"
+                    f"    return PyUnicode_FromString(r ? r : \"\");")
+        callbacks.append(f"""
+static PyObject* pletha_cb_{exp.name}(PyObject*, PyObject* args) {{
+{decls}
+{parse}
+{converts}
+{body}
+}}""")
+        registrations.append(
+            f'    {{ static PyMethodDef def = {{"{exp.name}", '
+            f'pletha_cb_{exp.name}, METH_VARARGS, nullptr}};\n'
+            f'      PyDict_SetItemString(dict, "{exp.name}", '
+            f'PyCFunction_New(&def, nullptr)); }}')
+    native_decls = "\n".join(c_declaration(e) for e in exports
+                             if e.lang not in PYTHON_LANGUAGES)
+    return f"""// Generated by pletha {VERSION}: CPython bridge. Do not edit.
+#include <Python.h>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+{PLETHA_LIST_TYPES}
+static PyObject* pletha_py_from_int_list(PlethaIntList v) {{
+    PyObject* list = PyList_New((Py_ssize_t)v.len);
+    for (long long i = 0; i < v.len; i++)
+        PyList_SetItem(list, (Py_ssize_t)i, PyLong_FromLongLong(v.items[i]));
+    return list;
+}}
+static PyObject* pletha_py_from_double_list(PlethaDoubleList v) {{
+    PyObject* list = PyList_New((Py_ssize_t)v.len);
+    for (long long i = 0; i < v.len; i++)
+        PyList_SetItem(list, (Py_ssize_t)i, PyFloat_FromDouble(v.items[i]));
+    return list;
+}}
+static PyObject* pletha_py_from_string_list(PlethaStringList v) {{
+    PyObject* list = PyList_New((Py_ssize_t)v.len);
+    for (long long i = 0; i < v.len; i++)
+        PyList_SetItem(list, (Py_ssize_t)i,
+                       PyUnicode_FromString(v.items[i] ? v.items[i] : ""));
+    return list;
+}}
+static PlethaIntList pletha_py_to_int_list(PyObject* o) {{
+    Py_ssize_t n = PySequence_Size(o);
+    long long* a = (long long*)std::malloc(sizeof(long long) * (n > 0 ? n : 1));
+    for (Py_ssize_t i = 0; i < n; i++) {{
+        PyObject* item = PySequence_GetItem(o, i);
+        a[i] = PyLong_AsLongLong(item); Py_DECREF(item);
+    }}
+    return pletha_int_list(n, a);
+}}
+static PlethaDoubleList pletha_py_to_double_list(PyObject* o) {{
+    Py_ssize_t n = PySequence_Size(o);
+    double* a = (double*)std::malloc(sizeof(double) * (n > 0 ? n : 1));
+    for (Py_ssize_t i = 0; i < n; i++) {{
+        PyObject* item = PySequence_GetItem(o, i);
+        a[i] = PyFloat_AsDouble(item); Py_DECREF(item);
+    }}
+    return pletha_double_list(n, a);
+}}
+static PlethaStringList pletha_py_to_string_list(PyObject* o) {{
+    Py_ssize_t n = PySequence_Size(o);
+    const char** a = (const char**)std::malloc(
+        sizeof(const char*) * (n > 0 ? n : 1));
+    for (Py_ssize_t i = 0; i < n; i++) {{
+        PyObject* item = PySequence_GetItem(o, i);
+        const char* s = PyUnicode_AsUTF8(item);
+        a[i] = s ? strdup(s) : "";
+        Py_DECREF(item);
+    }}
+    return pletha_string_list(n, a);
+}}
+
+extern "C" {{
+{native_decls}
+}}
+{''.join(callbacks)}
+
+static PyObject* pletha_module = nullptr;
+static const char* pletha_python_code = {json.dumps(python_code, ensure_ascii=False)};
+
+static bool pletha_ensure_python() {{
+    if (pletha_module) return true;
+    Py_Initialize();
+    pletha_module = PyImport_AddModule("__main__");
+    if (!pletha_module) return false;
+    PyObject* dict = PyModule_GetDict(pletha_module);
+{chr(10).join(registrations)}
+    if (!PyRun_String(pletha_python_code, Py_file_input, dict, dict)) {{
+        PyErr_Print();
+        return false;
+    }}
+    return true;
+}}
+{''.join(wrappers)}
+"""
+
+
+
+
+def js_bridge(exports: list[Export], js_code: str) -> str:
+    """Generate the C++ bridge that embeds QuickJS into the program."""
+    publish = "\n".join(
+        f"globalThis.{e.name} = {e.name};"
+        for e in exports if e.lang in JS_LANGUAGES)
+    js_code = js_code + "\n" + publish + "\n"
+    wrappers = []
+    for exp in exports:
+        if exp.lang not in JS_LANGUAGES:
+            continue
+        params = ", ".join(f"{C_TYPES[t]} {n}" for t, n in exp.params)
+        arg_exprs = []
+        for t, n in exp.params:
+            if t == "int":
+                arg_exprs.append(f"JS_NewInt32(pletha_js_ctx, {n})")
+            elif t == "bool":
+                arg_exprs.append(f"JS_NewBool(pletha_js_ctx, {n})")
+            elif t == "double":
+                arg_exprs.append(f"JS_NewFloat64(pletha_js_ctx, {n})")
+            elif t == "string":
+                arg_exprs.append(f"JS_NewString(pletha_js_ctx, {n} ? {n} : \"\")")
+            elif t in LIST_ELEM:
+                arg_exprs.append(
+                    f"pletha_js_from_{LIST_ELEM[t]}_list(pletha_js_ctx, {n})")
+        args_decl = ("JSValue argv[] = {" + ", ".join(arg_exprs) + "};"
+                     if arg_exprs else "JSValue* argv = nullptr;")
+        default = {"int": "0", "bool": "0", "double": "0.0",
+                   "string": '""', "void": "",
+                   "list<int>": "{0, nullptr}",
+                   "list<double>": "{0, nullptr}",
+                   "list<string>": "{0, nullptr}"}[exp.ret]
+        fail = f"return {default};" if exp.ret != "void" else "return;"
+        if exp.ret in ("int", "bool"):
+            convert = "int32_t out = 0; JS_ToInt32(pletha_js_ctx, &out, result);"
+            ret = "return (int)out;"
+        elif exp.ret == "double":
+            convert = "double out = 0; JS_ToFloat64(pletha_js_ctx, &out, result);"
+            ret = "return out;"
+        elif exp.ret == "string":
+            convert = ("static thread_local std::string buf;\n"
+                       "    const char* s = JS_ToCString(pletha_js_ctx, result);\n"
+                       "    buf = s ? s : \"\";\n"
+                       "    if (s) JS_FreeCString(pletha_js_ctx, s);")
+            ret = "return buf.c_str();"
+        elif exp.ret in LIST_ELEM:
+            convert = (f"{C_TYPES[exp.ret]} out = pletha_js_to_"
+                       f"{LIST_ELEM[exp.ret]}_list(pletha_js_ctx, result);")
+            ret = "return out;"
+        else:
+            convert = ""
+            ret = "return;"
+        wrappers.append(f"""
+extern "C" {C_TYPES[exp.ret]} {exp.name}({params}) {{
+    if (!pletha_ensure_js()) {fail}
+    JSValue global = JS_GetGlobalObject(pletha_js_ctx);
+    JSValue fn = JS_GetPropertyStr(pletha_js_ctx, global, "{exp.name}");
+    {args_decl}
+    JSValue result = JS_Call(pletha_js_ctx, fn, global, {len(arg_exprs)}, argv);
+    for (int i = 0; i < {len(arg_exprs)}; i++) JS_FreeValue(pletha_js_ctx, argv[i]);
+    JS_FreeValue(pletha_js_ctx, fn);
+    JS_FreeValue(pletha_js_ctx, global);
+    if (JS_IsException(result)) {{
+        pletha_js_print_error();
+        JS_FreeValue(pletha_js_ctx, result);
+        {fail}
+    }}
+    {convert}
+    JS_FreeValue(pletha_js_ctx, result);
+    {ret}
+}}""")
+
+    # Reverse direction: JS code can call native/python/lua exports.
+    callbacks, registrations = [], []
+    for exp in exports:
+        if exp.lang in JS_LANGUAGES:
+            continue
+        reads, frees = [], []
+        for i, (ty, nm) in enumerate(exp.params):
+            if ty in ("int", "bool"):
+                reads.append(f"    int32_t {nm} = 0; "
+                             f"JS_ToInt32(ctx, &{nm}, argv[{i}]);")
+            elif ty == "double":
+                reads.append(f"    double {nm} = 0; "
+                             f"JS_ToFloat64(ctx, &{nm}, argv[{i}]);")
+            elif ty in LIST_ELEM:
+                reads.append(f"    {C_TYPES[ty]} {nm} = pletha_js_to_"
+                             f"{LIST_ELEM[ty]}_list(ctx, argv[{i}]);")
+            else:
+                reads.append(f"    const char* {nm} = "
+                             f"JS_ToCString(ctx, argv[{i}]);")
+                frees.append(f"    JS_FreeCString(ctx, {nm});")
+        call_args = ", ".join(
+            (f"(int){nm}" if ty in ("int", "bool") else nm)
+            for ty, nm in exp.params)
+        if exp.ret == "void":
+            body = f"    {exp.name}({call_args});"
+            ret = "    return JS_UNDEFINED;"
+        elif exp.ret in ("int", "bool"):
+            body = f"    int r = {exp.name}({call_args});"
+            ret = "    return JS_NewInt32(ctx, r);"
+        elif exp.ret == "double":
+            body = f"    double r = {exp.name}({call_args});"
+            ret = "    return JS_NewFloat64(ctx, r);"
+        elif exp.ret in LIST_ELEM:
+            body = f"    {C_TYPES[exp.ret]} r = {exp.name}({call_args});"
+            ret = (f"    return pletha_js_from_{LIST_ELEM[exp.ret]}_list"
+                   f"(ctx, r);")
+        else:
+            body = f"    const char* r = {exp.name}({call_args});"
+            ret = "    return JS_NewString(ctx, r ? r : \"\");"
+        callbacks.append(f"""
+static JSValue pletha_js_cb_{exp.name}(JSContext* ctx, JSValueConst,
+                                       int, JSValueConst* argv) {{
+{chr(10).join(reads)}
+{body}
+{chr(10).join(frees)}
+{ret}
+}}""")
+        registrations.append(
+            f'    JS_SetPropertyStr(pletha_js_ctx, global, "{exp.name}",\n'
+            f'        JS_NewCFunction(pletha_js_ctx, pletha_js_cb_{exp.name},\n'
+            f'                        "{exp.name}", {len(exp.params)}));')
+    native_decls = "\n".join(c_declaration(e) for e in exports
+                             if e.lang not in JS_LANGUAGES)
+    return f"""// Generated by pletha {VERSION}: QuickJS bridge. Do not edit.
+#include "quickjs.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+{PLETHA_LIST_TYPES}
+static JSValue pletha_js_from_int_list(JSContext* ctx, PlethaIntList v) {{
+    JSValue arr = JS_NewArray(ctx);
+    for (long long i = 0; i < v.len; i++)
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i,
+                             JS_NewInt64(ctx, v.items[i]));
+    return arr;
+}}
+static JSValue pletha_js_from_double_list(JSContext* ctx,
+                                          PlethaDoubleList v) {{
+    JSValue arr = JS_NewArray(ctx);
+    for (long long i = 0; i < v.len; i++)
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i,
+                             JS_NewFloat64(ctx, v.items[i]));
+    return arr;
+}}
+static JSValue pletha_js_from_string_list(JSContext* ctx,
+                                          PlethaStringList v) {{
+    JSValue arr = JS_NewArray(ctx);
+    for (long long i = 0; i < v.len; i++)
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i,
+            JS_NewString(ctx, v.items[i] ? v.items[i] : ""));
+    return arr;
+}}
+static long long pletha_js_array_len(JSContext* ctx, JSValueConst v) {{
+    JSValue len = JS_GetPropertyStr(ctx, v, "length");
+    int64_t n = 0; JS_ToInt64(ctx, &n, len); JS_FreeValue(ctx, len);
+    return n > 0 ? n : 0;
+}}
+static PlethaIntList pletha_js_to_int_list(JSContext* ctx, JSValueConst v) {{
+    long long n = pletha_js_array_len(ctx, v);
+    long long* a = (long long*)std::malloc(sizeof(long long) * (n ? n : 1));
+    for (long long i = 0; i < n; i++) {{
+        JSValue item = JS_GetPropertyUint32(ctx, v, (uint32_t)i);
+        int64_t x = 0; JS_ToInt64(ctx, &x, item);
+        a[i] = x; JS_FreeValue(ctx, item);
+    }}
+    return pletha_int_list(n, a);
+}}
+static PlethaDoubleList pletha_js_to_double_list(JSContext* ctx,
+                                                 JSValueConst v) {{
+    long long n = pletha_js_array_len(ctx, v);
+    double* a = (double*)std::malloc(sizeof(double) * (n ? n : 1));
+    for (long long i = 0; i < n; i++) {{
+        JSValue item = JS_GetPropertyUint32(ctx, v, (uint32_t)i);
+        double x = 0; JS_ToFloat64(ctx, &x, item);
+        a[i] = x; JS_FreeValue(ctx, item);
+    }}
+    return pletha_double_list(n, a);
+}}
+static PlethaStringList pletha_js_to_string_list(JSContext* ctx,
+                                                 JSValueConst v) {{
+    long long n = pletha_js_array_len(ctx, v);
+    const char** a = (const char**)std::malloc(
+        sizeof(const char*) * (n ? n : 1));
+    for (long long i = 0; i < n; i++) {{
+        JSValue item = JS_GetPropertyUint32(ctx, v, (uint32_t)i);
+        const char* s = JS_ToCString(ctx, item);
+        a[i] = s ? strdup(s) : "";
+        if (s) JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, item);
+    }}
+    return pletha_string_list(n, a);
+}}
+
+extern "C" {{
+{native_decls}
+}}
+{''.join(callbacks)}
+
+static JSRuntime* pletha_js_rt = nullptr;
+static JSContext* pletha_js_ctx = nullptr;
+static const char* pletha_js_code = {json.dumps(js_code, ensure_ascii=False)};
+
+static void pletha_js_print_error() {{
+    JSValue exc = JS_GetException(pletha_js_ctx);
+    const char* s = JS_ToCString(pletha_js_ctx, exc);
+    std::fprintf(stderr, "JavaScript error: %s\\n", s ? s : "(unknown)");
+    if (s) JS_FreeCString(pletha_js_ctx, s);
+    JS_FreeValue(pletha_js_ctx, exc);
+}}
+
+static bool pletha_ensure_js() {{
+    if (pletha_js_ctx) return true;
+    pletha_js_rt = JS_NewRuntime();
+    pletha_js_ctx = JS_NewContext(pletha_js_rt);
+    {{
+        JSValue global = JS_GetGlobalObject(pletha_js_ctx);
+{chr(10).join(registrations)}
+        JS_FreeValue(pletha_js_ctx, global);
+    }}
+    JSValue result = JS_Eval(pletha_js_ctx, pletha_js_code,
+                             std::strlen(pletha_js_code),
+                             "<ple-js>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(result)) {{
+        pletha_js_print_error();
+        JS_FreeValue(pletha_js_ctx, result);
+        return false;
+    }}
+    JS_FreeValue(pletha_js_ctx, result);
+    return true;
+}}
+{''.join(wrappers)}
+"""
+
+
+# --- automatic dependency detection -------------------------------------
+# Scan each block for imports/includes and infer @depend lines, so the
+# author (human or AI) does not have to remember package names.
+C_HEADER_DEPS = {
+    "zlib.h": "zlib", "sqlite3.h": "sqlite3", "curl/curl.h": "libcurl",
+    "cairo/cairo.h": "cairo", "cairo.h": "cairo", "X11/Xlib.h": "x11", "X11/Xutil.h": "x11", "X11/keysym.h": "x11", "SDL2/SDL.h": "sdl2",
+    "SDL.h": "sdl2", "png.h": "libpng", "jpeglib.h": "libjpeg",
+    "ncurses.h": "ncurses", "readline/readline.h": "readline",
+    "gtk/gtk.h": "gtk+-3.0", "glib.h": "glib-2.0", "ffi.h": "libffi",
+    "pcre2.h": "libpcre2-8", "uv.h": "libuv", "hiredis/hiredis.h": "hiredis",
+    "mysql/mysql.h": "mysqlclient", "libpq-fe.h": "libpq",
+    "fmt/core.h": "fmt", "spdlog/spdlog.h": "spdlog",
+    "openssl/ssl.h": "openssl", "openssl/evp.h": "openssl",
+    "openssl/crypto.h": "openssl", "archive.h": "libarchive",
+    "lzma.h": "liblzma", "bzlib.h": "bzip2", "zstd.h": "libzstd",
+    "expat.h": "expat", "xml2/libxml/parser.h": "libxml-2.0",
+    "raylib.h": "raylib", "GL/gl.h": "gl", "GLFW/glfw3.h": "glfw3",
+    "vulkan/vulkan.h": "vulkan", "alsa/asoundlib.h": "alsa",
+}
+PY_IMPORT_DEPS = {
+    "PIL": "Pillow", "cv2": "opencv-python", "sklearn": "scikit-learn",
+    "yaml": "PyYAML", "bs4": "beautifulsoup4", "Crypto": "pycryptodome",
+    "dotenv": "python-dotenv", "serial": "pyserial", "usb": "pyusb",
+    "numpy": "numpy", "pandas": "pandas", "requests": "requests",
+    "flask": "flask", "fastapi": "fastapi", "django": "django",
+    "torch": "torch", "tensorflow": "tensorflow", "matplotlib": "matplotlib",
+    "scipy": "scipy", "sqlalchemy": "SQLAlchemy", "redis": "redis",
+    "pymysql": "PyMySQL", "psycopg2": "psycopg2-binary",
+    "openpyxl": "openpyxl", "lxml": "lxml", "pygame": "pygame",
+    "tkinter": None,  # stdlib, but needs system tk; no pip package
+}
+
+
+def detect_depends(blocks: list[Block]) -> list[Depend]:
+    """Infer @depend lines from imports/includes in each block."""
+    found: list[Depend] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(lang: str, spec: str | None):
+        if spec and (lang, spec) not in seen:
+            seen.add((lang, spec))
+            found.append(Depend(lang, spec))
+
+    for block in blocks:
+        if block.lang in NATIVE_LANGUAGES and block.lang not in ("asm", "s"):
+            for header in re.findall(r'#include\s*[<"]([^>"]+)[>"]', block.code):
+                add("c", C_HEADER_DEPS.get(header))
+        elif block.lang in PYTHON_LANGUAGES:
+            import ast
+            try:
+                tree = ast.parse(block.code)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                mods = []
+                if isinstance(node, ast.Import):
+                    mods = [a.name.split(".")[0] for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    mods = [node.module.split(".")[0]]
+                for mod in mods:
+                    if mod in sys.stdlib_module_names:
+                        continue
+                    add("python", PY_IMPORT_DEPS.get(mod, mod))
+    return found
+
+
+def lua_bridge(exports: list[Export], lua_code: str) -> str:
+    """Generate the C++ bridge that embeds Lua into the program."""
+    callbacks, registrations = [], []
+    for exp in exports:
+        if exp.lang in LUA_LANGUAGES:
+            continue
+        reads = []
+        for i, (ty, nm) in enumerate(exp.params, start=1):
+            if ty in LIST_ELEM:
+                conv = (f"{C_TYPES[ty]} {nm} = pletha_lua_to_"
+                        f"{LIST_ELEM[ty]}_list(L, {i});")
+            else:
+                conv = {"int": f"int {nm} = (int)luaL_checkinteger(L, {i});",
+                        "bool": f"int {nm} = lua_toboolean(L, {i});",
+                        "double": f"double {nm} = luaL_checknumber(L, {i});",
+                        "string": f"const char* {nm} = luaL_checkstring(L, {i});"}[ty]
+            reads.append("    " + conv)
+        call_args = ", ".join(nm for _, nm in exp.params)
+        if exp.ret == "void":
+            body = f"    {exp.name}({call_args});\n    return 0;"
+        elif exp.ret in ("int", "bool"):
+            body = f"    lua_pushinteger(L, {exp.name}({call_args}));\n    return 1;"
+        elif exp.ret == "double":
+            body = f"    lua_pushnumber(L, {exp.name}({call_args}));\n    return 1;"
+        elif exp.ret in LIST_ELEM:
+            body = (f"    pletha_lua_push_{LIST_ELEM[exp.ret]}_list"
+                    f"(L, {exp.name}({call_args}));\n    return 1;")
+        else:
+            body = (f"    const char* r = {exp.name}({call_args});\n"
+                    f"    lua_pushstring(L, r ? r : \"\");\n    return 1;")
+        callbacks.append(f"""
+static int pletha_lua_cb_{exp.name}(lua_State* L) {{
+{chr(10).join(reads)}
+{body}
+}}""")
+        registrations.append(
+            f'    lua_pushcfunction(pletha_lua, pletha_lua_cb_{exp.name});\n'
+            f'    lua_setglobal(pletha_lua, "{exp.name}");')
+    wrappers = []
+    for exp in exports:
+        if exp.lang not in LUA_LANGUAGES:
+            continue
+        params = ", ".join(f"{C_TYPES[ty]} {nm}" for ty, nm in exp.params)
+        pushes = []
+        for ty, nm in exp.params:
+            if ty in LIST_ELEM:
+                pushes.append(f"    pletha_lua_push_{LIST_ELEM[ty]}_list"
+                              f"(pletha_lua, {nm});")
+            else:
+                pushes.append("    " + {
+                    "int": f"lua_pushinteger(pletha_lua, {nm});",
+                    "bool": f"lua_pushboolean(pletha_lua, {nm});",
+                    "double": f"lua_pushnumber(pletha_lua, {nm});",
+                    "string": f"lua_pushstring(pletha_lua, {nm} ? {nm} : \"\");",
+                }[ty])
+        default = {"int": "0", "bool": "0", "double": "0.0",
+                   "string": '""', "void": "",
+                   "list<int>": "{0, nullptr}",
+                   "list<double>": "{0, nullptr}",
+                   "list<string>": "{0, nullptr}"}[exp.ret]
+        fail = f"return {default};" if exp.ret != "void" else "return;"
+        if exp.ret in ("int", "bool"):
+            convert = "int out = (int)lua_tointeger(pletha_lua, -1);"
+            ret = "lua_pop(pletha_lua, 1); return out;"
+        elif exp.ret == "double":
+            convert = "double out = lua_tonumber(pletha_lua, -1);"
+            ret = "lua_pop(pletha_lua, 1); return out;"
+        elif exp.ret == "string":
+            convert = ("static thread_local std::string buf;\n"
+                       "    const char* s = lua_tostring(pletha_lua, -1);\n"
+                       "    buf = s ? s : \"\";")
+            ret = "lua_pop(pletha_lua, 1); return buf.c_str();"
+        elif exp.ret in LIST_ELEM:
+            convert = (f"{C_TYPES[exp.ret]} out = pletha_lua_to_"
+                       f"{LIST_ELEM[exp.ret]}_list(pletha_lua, -1);")
+            ret = "lua_pop(pletha_lua, 1); return out;"
+        else:
+            convert = ""
+            ret = "lua_pop(pletha_lua, 1); return;"
+        wrappers.append(f"""
+extern "C" {C_TYPES[exp.ret]} {exp.name}({params}) {{
+    if (!pletha_ensure_lua()) {fail}
+    lua_getglobal(pletha_lua, "{exp.name}");
+{chr(10).join(pushes)}
+    if (lua_pcall(pletha_lua, {len(exp.params)}, 1, 0) != LUA_OK) {{
+        std::fprintf(stderr, "Lua error: %s\\n",
+                     lua_tostring(pletha_lua, -1));
+        lua_pop(pletha_lua, 1);
+        {fail}
+    }}
+    {convert}
+    {ret}
+}}""")
+    native_decls = "\n".join(c_declaration(e) for e in exports
+                             if e.lang not in LUA_LANGUAGES)
+    return f"""// Generated by pletha {VERSION}: Lua bridge. Do not edit.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+{PLETHA_LIST_TYPES}
+extern "C" {{
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+{native_decls}
+}}
+
+static void pletha_lua_push_int_list(lua_State* L, PlethaIntList v) {{
+    lua_createtable(L, (int)v.len, 0);
+    for (long long i = 0; i < v.len; i++) {{
+        lua_pushinteger(L, v.items[i]);
+        lua_rawseti(L, -2, (lua_Integer)(i + 1));
+    }}
+}}
+static void pletha_lua_push_double_list(lua_State* L, PlethaDoubleList v) {{
+    lua_createtable(L, (int)v.len, 0);
+    for (long long i = 0; i < v.len; i++) {{
+        lua_pushnumber(L, v.items[i]);
+        lua_rawseti(L, -2, (lua_Integer)(i + 1));
+    }}
+}}
+static void pletha_lua_push_string_list(lua_State* L, PlethaStringList v) {{
+    lua_createtable(L, (int)v.len, 0);
+    for (long long i = 0; i < v.len; i++) {{
+        lua_pushstring(L, v.items[i] ? v.items[i] : "");
+        lua_rawseti(L, -2, (lua_Integer)(i + 1));
+    }}
+}}
+static PlethaIntList pletha_lua_to_int_list(lua_State* L, int idx) {{
+    idx = lua_absindex(L, idx);
+    lua_Unsigned n = lua_rawlen(L, idx);
+    long long* a = (long long*)std::malloc(sizeof(long long) * (n ? n : 1));
+    for (lua_Unsigned i = 0; i < n; i++) {{
+        lua_rawgeti(L, idx, (lua_Integer)(i + 1));
+        a[i] = lua_tointeger(L, -1); lua_pop(L, 1);
+    }}
+    return pletha_int_list((long long)n, a);
+}}
+static PlethaDoubleList pletha_lua_to_double_list(lua_State* L, int idx) {{
+    idx = lua_absindex(L, idx);
+    lua_Unsigned n = lua_rawlen(L, idx);
+    double* a = (double*)std::malloc(sizeof(double) * (n ? n : 1));
+    for (lua_Unsigned i = 0; i < n; i++) {{
+        lua_rawgeti(L, idx, (lua_Integer)(i + 1));
+        a[i] = lua_tonumber(L, -1); lua_pop(L, 1);
+    }}
+    return pletha_double_list((long long)n, a);
+}}
+static PlethaStringList pletha_lua_to_string_list(lua_State* L, int idx) {{
+    idx = lua_absindex(L, idx);
+    lua_Unsigned n = lua_rawlen(L, idx);
+    const char** a = (const char**)std::malloc(
+        sizeof(const char*) * (n ? n : 1));
+    for (lua_Unsigned i = 0; i < n; i++) {{
+        lua_rawgeti(L, idx, (lua_Integer)(i + 1));
+        const char* s = lua_tostring(L, -1);
+        a[i] = s ? strdup(s) : "";
+        lua_pop(L, 1);
+    }}
+    return pletha_string_list((long long)n, a);
+}}
+
+static lua_State* pletha_lua = nullptr;
+static const char* pletha_lua_code = {json.dumps(lua_code, ensure_ascii=False)};
+{''.join(callbacks)}
+
+static bool pletha_ensure_lua() {{
+    if (pletha_lua) return true;
+    pletha_lua = luaL_newstate();
+    if (!pletha_lua) return false;
+    luaL_openlibs(pletha_lua);
+{chr(10).join(registrations)}
+    if (luaL_dostring(pletha_lua, pletha_lua_code) != LUA_OK) {{
+        std::fprintf(stderr, "Lua error: %s\\n",
+                     lua_tostring(pletha_lua, -1));
+        lua_pop(pletha_lua, 1);
+        return false;
+    }}
+    return true;
+}}
+{''.join(wrappers)}
+"""
+
+
+def ensure_lua(target: str = "linux", zig: str | None = None) -> Path:
+    """Return vendored Lua dir, building its static lib if needed."""
+    vendor = Path(__file__).resolve().parent / "vendor" / "lua"
+    if not (vendor / "lua.h").exists():
+        sys.exit(f"error: vendored Lua not found at {vendor}")
+    windows = target == "windows-x64"
+    lib = vendor / ("liblua-windows-x64.a" if windows else "liblua.a")
+    if not lib.exists():
+        print("building vendored Lua (first use only)...")
+        cc = [zig, "cc", "-target", "x86_64-windows-gnu"] if windows else ["gcc"]
+        objects = []
+        for src in sorted(vendor.glob("*.c")):
+            obj = vendor / (src.stem + ("-windows.o" if windows else ".o"))
+            run(cc + ["-O2", "-c", str(src), "-o", str(obj)])
+            objects.append(str(obj))
+        ar = [zig, "ar"] if windows else ["ar"]
+        run(ar + ["rcs", str(lib), *objects])
+    return vendor
+
+
+def find_tool(env: str, name: str, patterns: list[str]) -> str | None:
+    import glob as glob_mod
+    import shutil
+    if os.environ.get(env):
+        return os.environ[env]
+    found = shutil.which(name)
+    if found:
+        return found
+    for pattern in patterns:
+        for hit in sorted(glob_mod.glob(
+                os.path.expanduser(pattern)), reverse=True):
+            if os.access(hit, os.X_OK):
+                return hit
+    return None
+
+
+# --- Extensions -------------------------------------------------------
+# The core compiler is small (driver + vendored QuickJS/Lua sources).
+# Heavy toolchains are optional extensions, downloaded on demand into
+# ~/.pletha/toolchain/<name>:  pletha ext install rust
+EXTENSIONS = {
+    "zig": {
+        "desc": "Zig blocks + Windows cross-compilation",
+        "size": "~50 MB download",
+        "url": "https://ziglang.org/download/0.17.1/"
+               "zig-x86_64-linux-0.17.1.tar.xz",
+        "bin": "zig/zig", "strip": 1,
+    },
+    "go": {
+        "desc": "Go blocks",
+        "size": "~70 MB download",
+        "url": "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz",
+        "bin": "go/bin/go", "strip": 0,
+    },
+    "rust": {
+        "desc": "Rust blocks (+ cargo for @depend rust)",
+        "size": "~150 MB download",
+        "url": "https://sh.rustup.rs",
+        "bin": "rust/bin/rustc", "strip": 0,
+    },
+    "csharp": {
+        "desc": "C# blocks (.NET SDK + NativeAOT)",
+        "size": "~243 MB download",
+        "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/"
+               "10.0.405/dotnet-sdk-10.0.405-linux-x64.tar.gz",
+        "bin": "csharp/dotnet", "strip": 0,
+    },
+}
+EXT_ALIASES = {"c#": "csharp", "cs": "csharp", "dotnet": "csharp",
+               "rs": "rust", "golang": "go"}
+
+
+def ext_root() -> Path:
+    return Path.home() / ".pletha" / "toolchain"
+
+
+def ext_installed(name: str) -> Path | None:
+    path = ext_root() / EXTENSIONS[name]["bin"]
+    return path if os.access(path, os.X_OK) else None
+
+
+def ext_available(name: str) -> str | None:
+    """Toolchain already usable without downloading the extension:
+    env override, PATH, the extension dir, or a known local cache.
+    Mirrors the find_tool/find_zig searches used at compile time, so
+    `ext list` never claims a working language is missing."""
+    searches = {
+        "zig": ("PLETHA_ZIG", "zig",
+                ["~/.pletha/toolchain/zig/zig",
+                 "~/workspace/tools/zig-*/zig"]),
+        "go": ("PLETHA_GO", "go",
+               ["~/.pletha/toolchain/go/bin/go",
+                "~/workspace/tools/go*/bin/go", "/usr/local/go/bin/go"]),
+        "rust": ("PLETHA_RUSTC", "rustc",
+                 ["~/.pletha/toolchain/rust/bin/rustc",
+                  "~/workspace/tools/rustup/toolchains/*/bin/rustc",
+                  "~/.cargo/bin/rustc"]),
+        "csharp": ("PLETHA_DOTNET", "dotnet",
+                   ["~/.pletha/toolchain/csharp/dotnet",
+                    "~/workspace/tools/dotnet/dotnet"]),
+    }
+    env, tool, patterns = searches[name]
+    return find_tool(env, tool, patterns)
+
+
+def ext_hint(name: str) -> str:
+    return (f"error: this needs the '{name}' extension "
+            f"({EXTENSIONS[name]['desc']}, {EXTENSIONS[name]['size']}); "
+            f"run: pletha ext install {name}")
+
+
+def require_ext(name: str) -> None:
+    """Exit with an install hint, or auto-install if PLETHA_AUTO_EXT=1."""
+    if os.environ.get("PLETHA_AUTO_EXT") == "1":
+        ext_install(name)
+        return
+    sys.exit(ext_hint(name))
+
+
+def ext_install(name: str) -> None:
+    import tarfile
+    import urllib.request
+    info = EXTENSIONS[name]
+    if ext_installed(name):
+        print(f"extension '{name}' already installed: "
+              f"{ext_installed(name)}")
+        return
+    available = ext_available(name)
+    if available:
+        print(f"extension '{name}' not downloaded, but a usable "
+              f"toolchain already exists: {available}")
+        print("nothing to install; Pletha will reuse it")
+        return
+    dest = ext_root() / name
+    dest.mkdir(parents=True, exist_ok=True)
+    print(f"downloading {name} ({info['size']}) ...")
+    if name == "rust":
+        script = dest / "rustup-init.sh"
+        urllib.request.urlretrieve(info["url"], script)
+        env = dict(os.environ,
+                   RUSTUP_HOME=str(dest / "rustup"),
+                   CARGO_HOME=str(dest))
+        subprocess.run(["sh", str(script), "-y", "--profile", "minimal",
+                        "--no-modify-path"], env=env, check=True)
+        script.unlink()
+    else:
+        archive = dest / "download.tar"
+        urllib.request.urlretrieve(info["url"], archive)
+        print("extracting ...")
+        with tarfile.open(archive) as tar:
+            members = tar.getmembers()
+            if info["strip"]:
+                for m in members:
+                    parts = m.name.split("/", info["strip"])
+                    m.name = parts[-1] if len(parts) > 1 else ""
+                members = [m for m in members if m.name]
+            tar.extractall(dest, members=members, filter="data")
+        archive.unlink()
+    if not ext_installed(name):
+        sys.exit(f"error: extension '{name}' install failed; "
+                 f"expected {ext_root() / info['bin']}")
+    print(f"installed extension '{name}': {ext_installed(name)}")
+
+
+def ext_command(argv: list[str]) -> None:
+    if not argv or argv[0] == "list":
+        print("Pletha extensions (core compiler needs none of these):")
+        for name, info in EXTENSIONS.items():
+            path = ext_installed(name)
+            available = None if path else ext_available(name)
+            if path:
+                state = f"installed  {path}"
+            elif available:
+                state = f"available (existing toolchain)  {available}"
+            else:
+                state = "not installed"
+            print(f"  {name:<8} {info['desc']:<42} "
+                  f"{info['size']:<18} {state}")
+        print("install: pletha ext install <name>   "
+              "remove: pletha ext remove <name>")
+        return
+    action, names = argv[0], argv[1:]
+    if action not in ("install", "remove") or not names:
+        sys.exit("usage: pletha ext [list|install <name>...|"
+                 "remove <name>...]")
+    for raw in names:
+        name = EXT_ALIASES.get(raw, raw)
+        if name not in EXTENSIONS:
+            sys.exit(f"error: unknown extension '{raw}' "
+                     f"(have: {', '.join(EXTENSIONS)})")
+        if action == "install":
+            ext_install(name)
+        else:
+            import shutil as _sh
+            target = ext_root() / name
+            if target.exists():
+                _sh.rmtree(target)
+                print(f"removed extension '{name}'")
+            else:
+                print(f"extension '{name}' is not installed")
+
+
+def find_zig() -> str:
+    """Locate the Zig cross toolchain (env, PATH, or known caches)."""
+    candidates = []
+    if os.environ.get("PLETHA_ZIG"):
+        candidates.append(Path(os.environ["PLETHA_ZIG"]))
+    which = shutil.which("zig")
+    if which:
+        candidates.append(Path(which))
+    candidates.append(ext_root() / "zig" / "zig")
+    candidates += sorted(Path.home().glob("workspace/tools/zig-*/zig"), reverse=True)
+    candidates.append(Path(__file__).resolve().parent / ".pletha" / "toolchain" / "zig" / "zig")
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    require_ext("zig")
+    return str(ext_installed("zig"))
+
+
+def ensure_quickjs(target: str = "linux", zig: str | None = None) -> Path:
+    """Return the vendored QuickJS dir, building its static lib if needed."""
+    vendor = Path(__file__).resolve().parent / "vendor" / "quickjs"
+    if not (vendor / "quickjs.h").exists():
+        sys.exit(f"error: vendored QuickJS not found at {vendor}")
+    if target == "windows-x64":
+        lib = vendor / "libquickjs-windows-x64.a"
+        if not lib.exists():
+            print("building vendored QuickJS for Windows (first use only)...")
+            sources = ["quickjs.c", "dtoa.c", "libregexp.c", "libunicode.c",
+                       "cutils.c", "quickjs-libc.c"]
+            objects = []
+            for src_name in sources:
+                obj = vendor / (src_name.replace(".c", "-windows.o"))
+                run([zig, "cc", "-target", "x86_64-windows-gnu", "-O2",
+                     "-D_GNU_SOURCE", '-DCONFIG_VERSION="2026-06-04"',
+                     "-c", str(vendor / src_name), "-o", str(obj)])
+                objects.append(str(obj))
+            run([zig, "ar", "rcs", str(lib), *objects])
+        return vendor
+    lib = vendor / "libquickjs.a"
+    if not lib.exists():
+        # Build directly with gcc/ar: the lightweight core package ships
+        # only QuickJS sources/headers, not its Makefile, so first use
+        # must not depend on `make` or files outside the core tarball.
+        print("building vendored QuickJS (first use only)...")
+        sources = ["quickjs.c", "dtoa.c", "libregexp.c", "libunicode.c",
+                   "cutils.c", "quickjs-libc.c"]
+        objects = []
+        for src_name in sources:
+            obj = vendor / (Path(src_name).stem + ".o")
+            run(["gcc", "-O2", "-fwrapv", "-funsigned-char",
+                 "-D_GNU_SOURCE", '-DCONFIG_VERSION="2026-06-04"',
+                 "-c", str(vendor / src_name), "-o", str(obj)])
+            objects.append(str(obj))
+        run(["ar", "rcs", str(lib), *objects])
+        subprocess.run(["strip", "--strip-debug", str(lib)])
+    return vendor
+
+
+def _version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:4]) or (0,)
+
+
+def resolve_depends(depends: list[Depend], target: str = "linux"):
+    """Resolve @depend lines.
+
+    Returns (extra compile flags, extra link flags, lock entries).
+    Native deps go through pkg-config when available, else plain -l.
+    Python deps are checked for presence and version at compile time
+    so a missing package fails here with a clear message, not at
+    runtime inside the finished program.
+    """
+    compile_extra: list[str] = []
+    link_extra: list[str] = []
+    lock: list[dict] = []
+
+    for dep in depends:
+        if dep.lang in JS_LANGUAGES:
+            sys.exit("error: @depend js (npm packages) is not supported yet; "
+                     "only the JavaScript language itself is built in")
+        elif dep.lang in CSHARP_LANGUAGES:
+            lock.append({"lang": dep.lang, "spec": dep.spec,
+                         "resolved": "via nuget"})
+        elif dep.lang in RUST_LANGUAGES or dep.lang in GO_LANGUAGES:
+            # Resolved at build time via a generated Cargo project /
+            # go.mod; recorded here for the lock file.
+            lock.append({"lang": dep.lang, "spec": dep.spec,
+                         "resolved": "via cargo" if dep.lang in
+                         RUST_LANGUAGES else "via go modules"})
+        elif dep.lang in ZIG_LANGUAGES:
+            sys.exit("error: @depend zig is not supported yet; "
+                     "only the Zig standard library is available")
+        elif dep.lang in LUA_LANGUAGES:
+            sys.exit("error: @depend lua (LuaRocks packages) is not "
+                     "supported yet; only the Lua language itself "
+                     "(with its standard library) is built in")
+        elif dep.lang in PYTHON_LANGUAGES:
+            m = re.match(r"^([A-Za-z0-9_.-]+)\s*(>=|==|<=)?\s*([0-9][0-9A-Za-z.]*)?$",
+                         dep.spec)
+            if not m:
+                sys.exit(f"error: bad python dependency '{dep.spec}'")
+            name, op, wanted = m.group(1), m.group(2), m.group(3)
+            import importlib.metadata
+            import importlib.util
+            module = name.replace("-", "_")
+            if importlib.util.find_spec(module) is None:
+                sys.exit(f"error: python dependency '{name}' is not installed; "
+                         f"install it with: pip install '{dep.spec}'")
+            try:
+                found = importlib.metadata.version(name)
+            except importlib.metadata.PackageNotFoundError:
+                found = "stdlib"
+            if op and wanted and found != "stdlib":
+                ok = {">=": _version_tuple(found) >= _version_tuple(wanted),
+                      "==": _version_tuple(found) == _version_tuple(wanted),
+                      "<=": _version_tuple(found) <= _version_tuple(wanted)}[op]
+                if not ok:
+                    sys.exit(f"error: python dependency '{dep.spec}' not satisfied; "
+                             f"found {name} {found}")
+            lock.append({"lang": "python", "spec": dep.spec, "resolved": found})
+        elif target == "windows-x64":
+            # System pkg-config describes Linux libraries; for Windows
+            # only plain -l<name> against the mingw libraries is valid.
+            link_extra.append(f"-l{dep.spec}")
+            lock.append({"lang": dep.lang, "spec": dep.spec,
+                         "resolved": "mingw", "via": f"-l{dep.spec}"})
+        else:
+            probe = subprocess.run(["pkg-config", "--exists", dep.spec])
+            if probe.returncode == 0:
+                cflags = subprocess.run(["pkg-config", "--cflags", dep.spec],
+                                        capture_output=True, text=True).stdout
+                libs = subprocess.run(["pkg-config", "--libs", dep.spec],
+                                      capture_output=True, text=True).stdout
+                version = subprocess.run(["pkg-config", "--modversion", dep.spec],
+                                         capture_output=True, text=True).stdout.strip()
+                compile_extra += shlex.split(cflags)
+                link_extra += shlex.split(libs)
+                lock.append({"lang": dep.lang, "spec": dep.spec,
+                             "resolved": version, "via": "pkg-config"})
+            else:
+                link_extra.append(f"-l{dep.spec}")
+                lock.append({"lang": dep.lang, "spec": dep.spec,
+                             "resolved": "system", "via": f"-l{dep.spec}"})
+    return compile_extra, link_extra, lock
+
+
+def run(cmd: list[str], env: dict | None = None,
+        cwd: str | None = None) -> None:
+    print("+", " ".join(cmd))
+    if subprocess.run(cmd, env=env, cwd=cwd).returncode != 0:
+        sys.exit(f"error: command failed: {' '.join(cmd)}")
+
+
+def python_flags(flag: str) -> list[str]:
+    out = subprocess.run(["python3-config", flag], capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit("error: python3-config failed; Python development files are required")
+    return shlex.split(out.stdout.strip())
+
+
+def build(args) -> dict:
+    """Compile (or check) one .ple file; returns a result dict."""
+    source = Path(args.source)
+    text = source.read_text(encoding="utf-8")
+    exports, blocks, depends = parse(text)
+    auto_added: list[Depend] = []
+    if getattr(args, "auto_deps", False) or getattr(args, "write_deps", False):
+        existing = {(d.lang, d.spec.split(">")[0].split("=")[0].split("<")[0])
+                    for d in depends}
+        for dep in detect_depends(blocks):
+            if (dep.lang, dep.spec) not in existing:
+                depends.append(dep)
+                auto_added.append(dep)
+        if auto_added:
+            lines = [f"@depend {d.lang} {d.spec}" for d in auto_added]
+            print("auto-deps: added " + ", ".join(lines))
+            if getattr(args, "write_deps", False):
+                src_lines = text.splitlines()
+                at = 0
+                while at < len(src_lines) and (
+                        src_lines[at].strip().startswith(("//", "#", "@depend"))):
+                    at += 1
+                src_lines[at:at] = lines
+                source.write_text("\n".join(src_lines) + "\n",
+                                  encoding="utf-8")
+                print(f"auto-deps: wrote {len(lines)} @depend line(s) "
+                      f"into {source}")
+    langs = sorted({b.lang for b in blocks})
+    windows = args.target == "windows-x64"
+    zig = find_zig() if (windows or any(
+        b.lang in ZIG_LANGUAGES for b in blocks)) else None
+    if windows and any(b.lang in PYTHON_LANGUAGES for b in blocks):
+        sys.exit("error: Python blocks are not supported for --target "
+                 "windows-x64 yet (needs the Windows Python embeddable "
+                 "package); C, C++ and JavaScript work")
+    if windows and any(b.lang in RUST_LANGUAGES | GO_LANGUAGES
+                       | CSHARP_LANGUAGES
+                       for b in blocks):
+        sys.exit("error: Rust/Go blocks are not supported for "
+                 "--target windows-x64 yet; Linux target works")
+    if windows and any(b.lang in ("asm", "s") for b in blocks):
+        sys.exit("error: assembly blocks use the host calling convention "
+                 "and are not supported for --target windows-x64 yet")
+    if args.gui and not windows:
+        sys.exit("error: --gui currently only applies to --target windows-x64")
+    if windows and not args.output.lower().endswith(".exe"):
+        args.output += ".exe"
+    dep_cflags, dep_libs, lock_entries = resolve_depends(depends, args.target)
+    info = {"ok": True, "pletha": VERSION, "source": str(source),
+            "target": args.target, "languages": langs,
+            "exports": [{"lang": e.lang, "ret": e.ret, "name": e.name,
+                         "params": [{"type": ty, "name": nm}
+                                    for ty, nm in e.params]}
+                        for e in exports],
+            "dependencies": lock_entries, "checked": bool(args.check),
+            "auto_dependencies": [f"@depend {d.lang} {d.spec}"
+                                  for d in auto_added]}
+    if args.check:
+        print(f"ok: {source} ({', '.join(langs)}), "
+              f"{len(exports)} exports, {len(depends)} dependencies")
+        return info
+    if windows:
+        compile_flags = (["-Os", "-ffunction-sections", "-fdata-sections"]
+                         if args.release else []) + dep_cflags
+        link_flags = (["-Os", "-Wl,--gc-sections", "-s"]
+                      if args.release else [])
+        if args.gui:
+            link_flags.append("-Wl,--subsystem,windows")
+        compilers = {
+            "c": [zig, "cc", "-target", "x86_64-windows-gnu", "-c"],
+            "cpp": [zig, "c++", "-target", "x86_64-windows-gnu", "-c"],
+            "c++": [zig, "c++", "-target", "x86_64-windows-gnu", "-c"],
+        }
+        cxx = [zig, "c++", "-target", "x86_64-windows-gnu"]
+    else:
+        compile_flags = (["-Os", "-flto", "-ffunction-sections", "-fdata-sections"]
+                         if args.release else []) + dep_cflags
+        link_flags = (["-Os", "-flto", "-Wl,--gc-sections", "-s"]
+                      if args.release else [])
+        compilers = {lang: cmd for lang, (_, cmd) in NATIVE_LANGUAGES.items()}
+        cxx = ["g++"]
+
+    js_blocks = [b for b in blocks if b.lang in JS_LANGUAGES]
+    lua_blocks = [b for b in blocks if b.lang in LUA_LANGUAGES]
+    tmp_ctx = None
+    if args.keep_generated:
+        workdir = Path(args.keep_generated)
+        workdir.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="pletha-")
+        workdir = Path(tmp_ctx.name)
+
+    try:
+        objects: list[str] = []
+        extra_link: list[str] = []
+
+        # Native blocks, merged per language, with #line mapping.
+        for lang in langs:
+            if lang not in NATIVE_LANGUAGES:
+                continue
+            ext = NATIVE_LANGUAGES[lang][0]
+            compiler = compilers[lang]
+            parts = [declarations_for(exports, lang)]
+            for block in blocks:
+                if block.lang != lang:
+                    continue
+                if lang not in ("asm", "s"):
+                    parts.append(f'#line {block.start_line} "{source.name}"')
+                parts.append(block.code)
+            src = workdir / f"block_{lang}{ext}"
+            obj = workdir / f"block_{lang}.o"
+            src.write_text("\n".join(parts), encoding="utf-8")
+            run(compiler + compile_flags + [str(src), "-o", str(obj)])
+            objects.append(str(obj))
+
+        # Zig blocks compile to a native object via zig build-obj.
+        zig_blocks = [b for b in blocks if b.lang in ZIG_LANGUAGES]
+        if zig_blocks:
+            if not zig:
+                sys.exit("error: Zig blocks need the zig toolchain; "
+                         "install zig or set PLETHA_ZIG")
+            parts = [declarations_for(exports, "zig")]
+            parts += [b.code for b in zig_blocks]
+            src = workdir / "block_zig.zig"
+            obj = workdir / "block_zig.o"
+            src.write_text("\n".join(parts), encoding="utf-8")
+            cmd = [zig, "build-obj", str(src),
+                   "-O", "ReleaseSmall" if args.release else "Debug",
+                   f"-femit-bin={obj}"]
+            if windows:
+                cmd += ["-target", "x86_64-windows-gnu"]
+            run(cmd)
+            objects.append(str(obj))
+
+        # Rust blocks compile to a static library via rustc.
+        rust_blocks = [b for b in blocks if b.lang in RUST_LANGUAGES]
+        if rust_blocks:
+            rustc = find_tool("PLETHA_RUSTC", "rustc", [
+                "~/.pletha/toolchain/rust/bin/rustc",
+                "~/workspace/tools/rustup/toolchains/*/bin/rustc",
+                "~/.cargo/bin/rustc"])
+            if not rustc:
+                require_ext("rust")
+                rustc = str(ext_installed("rust"))
+            parts = [declarations_for(exports, "rust")]
+            parts += [b.code for b in rust_blocks]
+            code = "\n".join(parts)
+            rust_deps = [d.spec for d in depends
+                         if d.lang in RUST_LANGUAGES]
+            if rust_deps:
+                cargo = find_tool("PLETHA_CARGO", "cargo", [
+                    "~/.pletha/toolchain/rust/bin/cargo",
+                    "~/workspace/tools/rustup/toolchains/*/bin/cargo",
+                    "~/.cargo/bin/cargo"])
+                if not cargo:
+                    sys.exit("error: @depend rust needs cargo")
+                proj = workdir / "rustproj"
+                (proj / "src").mkdir(parents=True)
+                dep_lines = []
+                for spec in rust_deps:
+                    name, _, ver = spec.partition("@")
+                    name, _, ver2 = name.partition("=")
+                    dep_lines.append(
+                        f'{name} = "{ver or ver2 or "*"}"')
+                (proj / "Cargo.toml").write_text(
+                    '[package]\nname = "pletha_block"\n'
+                    'version = "0.1.0"\nedition = "2021"\n\n'
+                    '[lib]\ncrate-type = ["staticlib"]\n\n'
+                    '[dependencies]\n' + "\n".join(dep_lines) + "\n\n"
+                    '[profile.release]\nopt-level = "s"\n'
+                    'panic = "abort"\n', encoding="utf-8")
+                (proj / "src" / "lib.rs").write_text(code,
+                                                     encoding="utf-8")
+                env = dict(os.environ,
+                           PATH=str(Path(cargo).parent) + os.pathsep
+                           + os.environ.get("PATH", ""),
+                           CARGO_HOME=os.path.expanduser(
+                               "~/.cache/pletha/cargo"),
+                           CARGO_TARGET_DIR=str(proj / "target"))
+                run([cargo, "build", "--release",
+                     "--manifest-path", str(proj / "Cargo.toml")],
+                    env=env)
+                lib = proj / "target" / "release" / "libpletha_block.a"
+            else:
+                src = workdir / "block_rust.rs"
+                lib = workdir / "librust.a"
+                src.write_text(code, encoding="utf-8")
+                run([rustc, "--crate-type", "staticlib",
+                     "-C", f"opt-level={'s' if args.release else '0'}",
+                     "-C", "panic=abort", str(src), "-o", str(lib)])
+            objects.append(str(lib))
+            extra_link += ["-lpthread", "-ldl", "-lm"]
+
+        # Go blocks compile via cgo into a C archive.
+        go_blocks = [b for b in blocks if b.lang in GO_LANGUAGES]
+        if go_blocks:
+            go = find_tool("PLETHA_GO", "go", [
+                "~/.pletha/toolchain/go/bin/go",
+                "~/workspace/tools/go*/bin/go",
+                "/usr/local/go/bin/go"])
+            if not go:
+                require_ext("go")
+                go = str(ext_installed("go"))
+            decls = "\n".join(
+                c_declaration(e) for e in exports
+                if e.lang not in GO_LANGUAGES)
+            code = "\n".join(b.code for b in go_blocks)
+            imports = re.findall(r'^import\s+(?:\w+\s+)?"[^"]+"\s*$',
+                                 code, re.M)
+            code = re.sub(r'^import\s+(?:\w+\s+)?"[^"]+"\s*$', "",
+                          code, flags=re.M)
+            if "package " in code:
+                wrapped = code
+            else:
+                wrapped = ("package main\n\n/*\n" + PLETHA_LIST_TYPES
+                           + decls + "\n*/\nimport \"C\"\n"
+                           + "\n".join(imports) + "\n\n"
+                           + code + "\nfunc main() {}\n")
+            go_deps = [d.spec for d in depends if d.lang in GO_LANGUAGES]
+            env = dict(os.environ, CGO_ENABLED="1",
+                       GOFLAGS="-mod=mod", GOPATH=os.path.expanduser("~/.cache/pletha/gopath"),
+                       GOCACHE=os.path.expanduser("~/.cache/pletha/gocache"))
+            if go_deps:
+                proj = workdir / "goproj"
+                proj.mkdir()
+                src = proj / "main.go"
+                lib = workdir / "libgo.a"
+                src.write_text(wrapped, encoding="utf-8")
+                run([go, "mod", "init", "pletha/block"], env=env,
+                    cwd=str(proj))
+                for spec in go_deps:
+                    run([go, "get", spec], env=env, cwd=str(proj))
+                run([go, "mod", "tidy"], env=env, cwd=str(proj))
+                run([go, "build", "-buildmode=c-archive",
+                     "-o", str(lib), str(src)], env=env)
+            else:
+                src = workdir / "block_go.go"
+                lib = workdir / "libgo.a"
+                src.write_text(wrapped, encoding="utf-8")
+                run([go, "build", "-buildmode=c-archive",
+                     "-o", str(lib), str(src)], env=env)
+            objects.append(str(lib))
+            extra_link += ["-lpthread", "-ldl", "-lm"]
+
+        # C# blocks compile via .NET NativeAOT to a shared library,
+        # which is embedded into the executable and loaded at runtime
+        # (memfd + dlopen), keeping the output a single file.
+        cs_blocks = [b for b in blocks if b.lang in CSHARP_LANGUAGES]
+        if cs_blocks:
+            dotnet = find_tool("PLETHA_DOTNET", "dotnet", [
+                "~/.pletha/toolchain/csharp/dotnet",
+                "~/workspace/tools/dotnet/dotnet"])
+            if not dotnet:
+                require_ext("csharp")
+                dotnet = str(ext_installed("csharp"))
+            ver = subprocess.run([dotnet, "--version"],
+                                 capture_output=True, text=True).stdout
+            tfm = "net" + ver.strip().split(".")[0] + ".0"
+            proj = workdir / "csproj"
+            proj.mkdir()
+            cs_deps = [d.spec for d in depends
+                       if d.lang in CSHARP_LANGUAGES]
+            pkg = "".join(
+                f'    <PackageReference Include="{s.partition("@")[0]}" '
+                f'Version="{s.partition("@")[2] or "*"}" />\n'
+                for s in cs_deps)
+            (proj / "lib.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n'
+                f'    <TargetFramework>{tfm}</TargetFramework>\n'
+                '    <PublishAot>true</PublishAot>\n'
+                '    <NativeLib>Shared</NativeLib>\n'
+                '    <SelfContained>true</SelfContained>\n'
+                '    <OptimizationPreference>Size'
+                '</OptimizationPreference>\n'
+                '    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n'
+                '  </PropertyGroup>\n'
+                + (f'  <ItemGroup>\n{pkg}  </ItemGroup>\n' if pkg else '')
+                + '</Project>\n', encoding="utf-8")
+            code = declarations_for(exports, "csharp") + "\n".join(
+                b.code for b in cs_blocks)
+            (proj / "lib.cs").write_text(code, encoding="utf-8")
+            env = dict(os.environ,
+                       DOTNET_CLI_TELEMETRY_OPTOUT="1",
+                       DOTNET_NOLOGO="1",
+                       NUGET_PACKAGES=os.path.expanduser(
+                           "~/.cache/pletha/nuget"))
+            run([dotnet, "publish", str(proj / "lib.csproj"),
+                 "-r", "linux-x64", "-c", "Release",
+                 "-o", str(proj / "out")], env=env)
+            so = proj / "out" / "lib.so"
+            data = so.read_bytes()
+            hexbytes = ",".join(str(b) for b in data)
+            shims = []
+            for e in exports:
+                if e.lang not in CSHARP_LANGUAGES:
+                    continue
+                params = ", ".join(f"{C_TYPES[ty]} {nm}"
+                                   for ty, nm in e.params)
+                call_args = ", ".join(nm for _, nm in e.params)
+                sig = ", ".join(C_TYPES[ty] for ty, _ in e.params) or "void"
+                ret = "" if e.ret == "void" else "return "
+                shims.append(
+                    f"{C_TYPES[e.ret]} {e.name}({params}) {{ "
+                    f"typedef {C_TYPES[e.ret]} (*fn_t)({sig}); "
+                    f"fn_t fn = (fn_t)pletha_cs_sym(\"{e.name}\"); "
+                    f"{ret}fn({call_args}); }}")
+            shim = workdir / "bridge_csharp.c"
+            shim.write_text(
+                "#define _GNU_SOURCE\n#include <dlfcn.h>\n"
+                "#include <stdio.h>\n#include <stdlib.h>\n"
+                "#include <sys/mman.h>\n#include <unistd.h>\n"
+                + PLETHA_LIST_TYPES
+                + f"static const unsigned char pletha_cs_lib[] = "
+                  f"{{{hexbytes}}};\n"
+                "static void* pletha_cs_handle;\n"
+                "static void* pletha_cs_sym(const char* name) {\n"
+                "  if (!pletha_cs_handle) {\n"
+                "    int fd = memfd_create(\"pletha-cs\", 0);\n"
+                "    if (fd < 0 || write(fd, pletha_cs_lib, "
+                "sizeof(pletha_cs_lib)) < 0) { perror(\"pletha c#\"); "
+                "exit(1); }\n"
+                "    char path[64]; snprintf(path, sizeof(path), "
+                "\"/proc/self/fd/%d\", fd);\n"
+                "    pletha_cs_handle = dlopen(path, "
+                "RTLD_NOW | RTLD_GLOBAL);\n"
+                "    if (!pletha_cs_handle) { fprintf(stderr, "
+                "\"pletha c#: %s\\n\", dlerror()); exit(1); }\n"
+                "  }\n"
+                "  void* sym = dlsym(pletha_cs_handle, name);\n"
+                "  if (!sym) { fprintf(stderr, \"pletha c#: %s\\n\", "
+                "dlerror()); exit(1); }\n"
+                "  return sym;\n}\n"
+                + "\n".join(shims) + "\n", encoding="utf-8")
+            obj = workdir / "bridge_csharp.o"
+            run(["gcc", "-c", str(shim), "-o", str(obj)])
+            objects.append(str(obj))
+            extra_link += ["-ldl", "-Wl,--export-dynamic"]
+
+        # Python blocks become one embedded-interpreter bridge.
+        python_blocks = [b for b in blocks if b.lang in PYTHON_LANGUAGES]
+        if python_blocks:
+            code = "\n".join(b.code for b in python_blocks)
+            src = workdir / "bridge_python.cpp"
+            obj = workdir / "bridge_python.o"
+            src.write_text(python_bridge(exports, code), encoding="utf-8")
+            run(["g++", "-c", *compile_flags, *python_flags("--includes"),
+                 str(src), "-o", str(obj)])
+            objects.append(str(obj))
+            out = subprocess.run(["python3-config", "--embed", "--ldflags"],
+                                 capture_output=True, text=True)
+            if out.returncode != 0:
+                sys.exit("error: python3-config --embed --ldflags failed")
+            extra_link = shlex.split(out.stdout.strip())
+
+        # JavaScript blocks become one embedded-QuickJS bridge.
+        if js_blocks:
+            vendor = ensure_quickjs(args.target, zig)
+            code = "\n".join(b.code for b in js_blocks)
+            src = workdir / "bridge_js.cpp"
+            obj = workdir / "bridge_js.o"
+            src.write_text(js_bridge(exports, code), encoding="utf-8")
+            run([*cxx, "-c", *compile_flags, f"-I{vendor}",
+                 str(src), "-o", str(obj)])
+            objects.append(str(obj))
+            if windows:
+                extra_link += [str(vendor / "libquickjs-windows-x64.a"),
+                               "-lm", "-lws2_32", "-lpthread"]
+            else:
+                extra_link += [str(vendor / "libquickjs.a"),
+                               "-lm", "-ldl", "-lpthread"]
+
+        # Lua blocks become one embedded-Lua bridge (vendored, static).
+        if lua_blocks:
+            vendor = ensure_lua(args.target, zig)
+            code = "\n".join(b.code for b in lua_blocks)
+            src = workdir / "bridge_lua.cpp"
+            obj = workdir / "bridge_lua.o"
+            src.write_text(lua_bridge(exports, code), encoding="utf-8")
+            run([*cxx, "-c", *compile_flags, f"-I{vendor}",
+                 str(src), "-o", str(obj)])
+            objects.append(str(obj))
+            lib = vendor / ("liblua-windows-x64.a" if windows else "liblua.a")
+            extra_link += [str(lib), "-lm"] + ([] if windows else ["-ldl"])
+
+        run([*cxx, *link_flags, *objects, "-o", args.output, *extra_link, *dep_libs])
+    finally:
+        if tmp_ctx:
+            tmp_ctx.cleanup()
+
+    size = Path(args.output).stat().st_size
+    human = f"{size / 1024:.1f} KB" if size < 1024 * 1024 else f"{size / 1024 / 1024:.2f} MB"
+    mode = "release" if args.release else "debug"
+    print(f"done: {source} ({', '.join(langs)}) -> {args.output} [{mode}, {human}]")
+    if python_blocks:
+        print("note: Python runtime is dynamically linked (libpython), "
+              "not included in the size above")
+    if js_blocks:
+        print("note: QuickJS engine is statically linked, "
+              "already included in the size above")
+    if lua_blocks:
+        print("note: Lua interpreter is statically linked, "
+              "already included in the size above")
+    if lock_entries and not args.no_lock:
+        lock_path = source.with_suffix(".lock.json")
+        lock_path.write_text(json.dumps(
+            {"pletha": VERSION, "source": source.name,
+             "target": args.target,
+             "languages": langs, "dependencies": lock_entries},
+            indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"lock: {lock_path}")
+    info.update({"output": args.output, "size_bytes": size,
+                 "mode": mode})
+    if args.run and windows:
+        print("note: --run skipped; a Windows .exe cannot run on Linux "
+              "without Wine")
+    elif args.run:
+        print(f"--- running {args.output} ---", flush=True)
+        exe = args.output if "/" in args.output else f"./{args.output}"
+        if getattr(args, "json", False):
+            proc = subprocess.run([exe], capture_output=True, text=True)
+            info["stdout"] = proc.stdout
+            info["stderr"] = proc.stderr
+            info["run_exit_code"] = proc.returncode
+        else:
+            info["run_exit_code"] = subprocess.run([exe]).returncode
+    return info
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "ext":
+        ext_command(sys.argv[2:])
+        return
+    parser = argparse.ArgumentParser(
+        description="Compile a multi-language .ple file into one executable")
+    parser.add_argument("source", help="input .ple file")
+    parser.add_argument("-o", "--output", default="a.out",
+                        help="output executable (default: a.out)")
+    parser.add_argument("--run", action="store_true",
+                        help="run the program right after compiling")
+    parser.add_argument("--release", action="store_true",
+                        help="optimize for size: -Os, LTO, dead-code "
+                             "elimination and symbol stripping")
+    parser.add_argument("--keep-generated", metavar="DIR",
+                        help="write generated sources to DIR instead of a temp dir")
+    parser.add_argument("--target", choices=["linux", "windows-x64"],
+                        default="linux",
+                        help="build target (default: linux); windows-x64 "
+                             "cross-compiles a Windows .exe via Zig")
+    parser.add_argument("--gui", action="store_true",
+                        help="Windows only: GUI subsystem, no console window")
+    parser.add_argument("--no-lock", action="store_true",
+                        help="do not write the <name>.lock.json file")
+    parser.add_argument("--check", action="store_true",
+                        help="parse and validate only, do not compile")
+    parser.add_argument("--json", action="store_true",
+                        help="machine-readable JSON result (for AI agents "
+                             "and other tools)")
+    parser.add_argument("--auto-deps", action="store_true",
+                        help="auto-detect dependencies from imports/"
+                             "includes and add missing @depend lines")
+    parser.add_argument("--write-deps", action="store_true",
+                        help="with --auto-deps, also write detected "
+                             "@depend lines back into the source file")
+    parser.add_argument("--version", action="version",
+                        version=f"pletha {VERSION}")
+    args = parser.parse_args()
+    if not args.json:
+        info = build(args)
+        sys.exit(info.get("run_exit_code", 0))
+    # JSON mode: capture build chatter; emit one JSON object on stdout.
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            info = build(args)
+    except SystemExit as exc:
+        message = str(exc.code) if exc.code not in (None, 0) else "error"
+        m = re.search(r"line (\d+)", message)
+        print(json.dumps({"ok": False, "pletha": VERSION,
+                          "error": {"message": message,
+                                    "line": int(m.group(1)) if m else None},
+                          "log": buf.getvalue()},
+                         ensure_ascii=False, indent=2))
+        sys.exit(1)
+    except FileNotFoundError as exc:
+        print(json.dumps({"ok": False, "pletha": VERSION,
+                          "error": {"message": f"error: {exc}",
+                                    "line": None}},
+                         ensure_ascii=False, indent=2))
+        sys.exit(1)
+    info["log"] = buf.getvalue()
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    sys.exit(info.get("run_exit_code", 0))
+
+
+if __name__ == "__main__":
+    main()

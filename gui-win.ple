@@ -1,0 +1,73 @@
+// Windows GUI program: C + JavaScript logic, Win32 window in C++.
+// Build: ./pletha gui-win.ple -o gui-win --target windows-x64 --gui --release
+@export c  int    ple_add(int a, int b)
+@export js int    ple_fib(int n)
+
+@lang c
+int ple_add(int a, int b) {
+    return a + b;
+}
+@end
+
+@lang js
+const ple_fib = (n) => n < 2 ? n : ple_fib(n - 1) + ple_fib(n - 2);
+@end
+
+@lang cpp
+#include <windows.h>
+#include <string>
+
+static int clicks = 0;
+static HWND label = nullptr;
+
+static std::wstring text() {
+    return L"pletha Windows GUI\r\n\r\n"
+           L"C: 20 + 22 = " + std::to_wstring(ple_add(20, 22)) + L"\r\n"
+           L"JavaScript: fib(15) = " + std::to_wstring(ple_fib(15)) + L"\r\n"
+           L"Clicks: " + std::to_wstring(clicks);
+}
+
+static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND && LOWORD(wp) == 1) {
+        clicks++;
+        SetWindowTextW(label, text().c_str());
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
+    const wchar_t* cls = L"PlethaGuiWindow";
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = cls;
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    RegisterClassW(&wc);
+
+    HWND hwnd = CreateWindowExW(0, cls, L"pletha GUI", WS_OVERLAPPEDWINDOW,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 520, 360,
+                                nullptr, nullptr, inst, nullptr);
+    label = CreateWindowExW(0, L"STATIC", text().c_str(),
+                            WS_CHILD | WS_VISIBLE,
+                            30, 30, 440, 140, hwnd, nullptr, inst, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Click me",
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    160, 220, 180, 44, hwnd, (HMENU)1, inst, nullptr);
+
+    ShowWindow(hwnd, show);
+    UpdateWindow(hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+@end

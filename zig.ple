@@ -1,0 +1,17 @@
+// Seventh language: Zig. Explicit block + bare + inline, calling C.
+@export c int ple_add(int a, int b)
+
+@lang c
+int ple_add(int a, int b) { return a + b; }
+@end
+
+export fn ple_zig_double_add(a: i32, b: i32) i32 {
+    return ple_add(a, b) * 2;   // Zig calling C (auto-detected, auto-exported)
+}
+
+#include <cstdio>
+int main() {
+    printf("Zig->C : (3 + 4) * 2 = %d\n", ple_zig_double_add(3, 4));
+    printf("inline zig = %d\n", @zig { @as(i32, 6 * 7) });
+    return 0;
+}

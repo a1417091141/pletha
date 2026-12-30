@@ -1,0 +1,64 @@
+// List types across languages: list<int>, list<double>, list<string>
+@export python list<int>    ple_py_squares(list<int> xs)
+@export js     list<string> ple_js_upper(list<string> words)
+@export lua    list<double> ple_lua_halve(list<double> xs)
+@export c      int          ple_c_sum(list<int> xs)
+@export python int          ple_py_use_c(list<int> xs)
+
+@lang c
+int ple_c_sum(PlethaIntList xs) {
+    long long s = 0;
+    for (long long i = 0; i < xs.len; i++) s += xs.items[i];
+    return (int)s;
+}
+@end
+
+@lang python
+def ple_py_squares(xs):
+    return [x * x for x in xs]
+def ple_py_use_c(xs):
+    return ple_c_sum(xs) + 1000      # Python passes a list to C
+@end
+
+@lang js
+const ple_js_upper = (words) => words.map(w => w.toUpperCase());
+@end
+
+@lang lua
+function ple_lua_halve(xs)
+  local out = {}
+  for i, x in ipairs(xs) do out[i] = x / 2 end
+  return out
+end
+@end
+
+@lang cpp
+#include <cstdio>
+#include <string>
+int main() {
+    long long nums[] = {1, 2, 3, 4};
+    PlethaIntList squares = ple_py_squares(pletha_int_list(4, nums));
+    std::printf("Python squares:");
+    for (long long i = 0; i < squares.len; i++)
+        std::printf(" %lld", squares.items[i]);
+    std::printf("\n");
+
+    const char* words[] = {"hello", "pletha"};
+    PlethaStringList upper = ple_js_upper(pletha_string_list(2, words));
+    std::printf("JS upper:");
+    for (long long i = 0; i < upper.len; i++)
+        std::printf(" %s", upper.items[i]);
+    std::printf("\n");
+
+    double vals[] = {10.0, 7.0};
+    PlethaDoubleList halves = ple_lua_halve(pletha_double_list(2, vals));
+    std::printf("Lua halves:");
+    for (long long i = 0; i < halves.len; i++)
+        std::printf(" %.1f", halves.items[i]);
+    std::printf("\n");
+
+    std::printf("Python->C list sum + 1000 = %d\n",
+                ple_py_use_c(pletha_int_list(4, nums)));
+    return 0;
+}
+@end

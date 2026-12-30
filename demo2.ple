@@ -1,0 +1,37 @@
+// One file, three languages, zero glue code.
+// The @export lines are the whole interface definition:
+// pletha generates the declarations and the Python bridge.
+@export c      int    ple_add(int a, int b)
+@export python int    ple_square(int x)
+@export python string ple_greet(string name)
+@export python double ple_average(double a, double b)
+
+@lang c
+int ple_add(int a, int b) {
+    return a + b;
+}
+@end
+
+@lang python
+def ple_square(x):
+    return x * x
+
+def ple_greet(name):
+    return "Hello, " + name + "! (from Python)"
+
+def ple_average(a, b):
+    return (a + b) / 2
+@end
+
+@lang cpp
+#include <iostream>
+
+int main() {
+    std::cout << "C      : 20 + 22   = " << ple_add(20, 22) << "\n";
+    std::cout << "Python : 9 squared = " << ple_square(9) << "\n";
+    std::cout << "Python : average   = " << ple_average(3.0, 4.0) << "\n";
+    std::cout << ple_greet("world") << "\n";
+    std::cout << "C++ linked it all into one program.\n";
+    return 0;
+}
+@end

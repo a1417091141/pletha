@@ -1,0 +1,22 @@
+// No @lang, no @export: languages and interfaces are auto-detected.
+// ple_* functions are exported automatically.
+
+int ple_add(int a, int b) { return a + b; }
+
+def ple_square(x):
+    return x * x
+
+const ple_fib = (n) => n < 2 ? n : ple_fib(n - 1) + ple_fib(n - 2);
+
+function ple_greet(name)
+  return "hello"
+end
+
+#include <cstdio>
+int main() {
+    printf("C      : %d\n", ple_add(20, 22));
+    printf("Python : %d\n", ple_square(9));
+    printf("JS     : %d\n", ple_fib(15));
+    printf("Lua    : %s\n", ple_greet(0));
+    return 0;
+}

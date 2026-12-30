@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Pletha Playground: a local web GUI on top of the pletha CLI.
+
+The compiler stays CLI-first (AI agents, scripts, CI); this is the
+human-facing companion: edit one .ple file, check/build/run in the
+browser. Binds to 127.0.0.1 only.
+
+Run:  ./pletha-gui [--port 8765]   then open http://127.0.0.1:8765
+"""
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+EXAMPLES = ["csharp.ple", "deps2.ple", "rustgo.ple", "zig.ple", "bare.ple", "mixed.ple", "lists.ple", "chain.ple", "demo5.ple", "demo4.ple", "tool.ple", "bench.ple", "demo3.ple",
+            "demo-win.ple", "gui-win.ple"]
+
+PAGE = """<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<title>Pletha Playground</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { font-family: system-ui, sans-serif; background: #14161a;
+         color: #e6e6e6; height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+           background: #1c1f26; border-bottom: 1px solid #2c3038; flex-wrap: wrap; }
+  header h1 { font-size: 17px; } header h1 span { color: #8ab4f8; }
+  select, button { background: #262a33; color: #e6e6e6; border: 1px solid #3a3f4a;
+                   border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #31363f; }
+  button.primary { background: #2b5ea7; border-color: #2b5ea7; }
+  label { font-size: 13px; color: #aab; display: flex; gap: 5px; align-items: center; }
+  main { flex: 1; display: flex; min-height: 0; }
+  #editor { flex: 3; background: #101216; color: #d6deeb; border: 0; outline: 0;
+            padding: 14px; font: 13.5px/1.55 ui-monospace, Consolas, monospace;
+            resize: none; tab-size: 4; }
+  #side { flex: 2; display: flex; flex-direction: column; border-left: 1px solid #2c3038; }
+  #status { padding: 8px 14px; font-size: 12.5px; color: #9fb3c8;
+            border-bottom: 1px solid #2c3038; min-height: 34px; }
+  #out { flex: 1; padding: 14px; overflow: auto; white-space: pre-wrap;
+         font: 13px/1.55 ui-monospace, Consolas, monospace; }
+  .err { color: #ff8a80; } .ok { color: #9ccc65; }
+</style></head><body>
+<header>
+  <h1>Pletha <span>Playground</span></h1>
+  <select id="example"></select>
+  <select id="target"><option value="linux">Linux</option>
+    <option value="windows-x64">Windows x64 (.exe)</option></select>
+  <label><input type="checkbox" id="release" checked> release</label>
+  <button onclick="act('check')">Check</button>
+  <button onclick="act('build')">Build</button>
+  <button class="primary" onclick="act('run')">▶ Run</button>
+</header>
+<main>
+  <textarea id="editor" spellcheck="false"></textarea>
+  <div id="side"><div id="status">one file, many languages, zero glue</div>
+  <div id="out"></div></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+async function loadExamples() {
+  const names = await (await fetch('/api/examples')).json();
+  $('example').innerHTML = names.map(n => `<option>${n}</option>`).join('');
+  $('example').onchange = async () => {
+    $('editor').value = await (await fetch('/api/example?name=' +
+      encodeURIComponent($('example').value))).text();
+  };
+  $('example').onchange();
+}
+$('editor').addEventListener('keydown', e => {
+  if (e.key === 'Tab') { e.preventDefault();
+    document.execCommand('insertText', false, '    '); }
+});
+async function act(action) {
+  $('status').textContent = action + '…'; $('out').textContent = '';
+  const r = await (await fetch('/api/action', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action, source: $('editor').value,
+      target: $('target').value, release: $('release').checked})})).json();
+  if (!r.ok) {
+    $('status').innerHTML = '<span class="err">✗ error' +
+      (r.error.line ? ' at line ' + r.error.line : '') + '</span>';
+    $('out').innerHTML = '<span class="err"></span>';
+    $('out').firstChild.textContent = r.error.message;
+    return;
+  }
+  let s = '✓ ' + r.languages.join(' + ');
+  if (r.size_bytes) s += ' → ' + (r.size_bytes/1024).toFixed(1) + ' KB';
+  if (r.run_exit_code !== undefined) s += ' · exit ' + r.run_exit_code;
+  $('status').innerHTML = '<span class="ok">' + s + '</span>';
+  $('out').textContent = r.stdout ||
+    (action === 'check' ? r.exports.map(e =>
+      `@export ${e.lang} ${e.ret} ${e.name}(` +
+      e.params.map(p => p.type + ' ' + p.name).join(', ') + ')').join('\\n')
+      : 'build ok');
+}
+loadExamples();
+</script></body></html>"""
+
+
+def run_pletha(action: str, source: str, target: str, release: bool) -> dict:
+    with tempfile.TemporaryDirectory(prefix="pletha-gui-") as td:
+        src = Path(td) / "main.ple"
+        src.write_text(source, encoding="utf-8")
+        cmd = [sys.executable, str(HERE / "pletha"), str(src),
+               "--json", "--auto-deps", "--target", target]
+        if action == "check":
+            cmd.append("--check")
+        else:
+            cmd += ["-o", str(Path(td) / "app")]
+            if release:
+                cmd.append("--release")
+            if action == "run":
+                cmd.append("--run")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=180)
+            return json.loads(proc.stdout)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": {"message": "timeout", "line": None}}
+        except json.JSONDecodeError:
+            return {"ok": False, "error": {
+                "message": proc.stdout + proc.stderr, "line": None}}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):  # quiet
+        pass
+
+    def send_body(self, body: bytes, ctype: str):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/":
+            self.send_body(PAGE.encode(), "text/html; charset=utf-8")
+        elif self.path == "/api/examples":
+            names = [n for n in EXAMPLES if (HERE / n).exists()]
+            self.send_body(json.dumps(names).encode(), "application/json")
+        elif self.path.startswith("/api/example?name="):
+            name = Path(self.path.split("=", 1)[1]).name
+            f = HERE / name
+            self.send_body(f.read_bytes() if f.suffix == ".ple" and f.exists()
+                           else b"", "text/plain; charset=utf-8")
+        else:
+            self.send_response(404); self.end_headers()
+
+    def do_POST(self):
+        if self.path != "/api/action":
+            self.send_response(404); self.end_headers(); return
+        length = int(self.headers.get("Content-Length", 0))
+        req = json.loads(self.rfile.read(length) or b"{}")
+        result = run_pletha(req.get("action", "check"),
+                            req.get("source", ""),
+                            req.get("target", "linux"),
+                            bool(req.get("release")))
+        self.send_body(json.dumps(result, ensure_ascii=False).encode(),
+                       "application/json")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Pletha Playground (web GUI)")
+    ap.add_argument("--port", type=int, default=8765)
+    args = ap.parse_args()
+    print(f"Pletha Playground: http://127.0.0.1:{args.port}  (Ctrl+C to stop)")
+    HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()

@@ -1,0 +1,25 @@
+// Rust and Go join: both call C, C++ calls both, plus inline Rust/Go.
+@export c int ple_add(int a, int b)
+
+@lang c
+int ple_add(int a, int b) { return a + b; }
+@end
+
+#[no_mangle]
+pub extern "C" fn ple_rust_use(a: i32, b: i32) -> i32 {
+    unsafe { ple_add(a, b) * 2 }
+}
+
+//export ple_go_use
+func ple_go_use(a, b C.int) C.int {
+    return C.ple_add(a, b) * 3
+}
+
+#include <cstdio>
+int main() {
+    printf("Rust->C : (3 + 4) * 2 = %d\n", ple_rust_use(3, 4));
+    printf("Go->C   : (3 + 4) * 3 = %d\n", ple_go_use(3, 4));
+    printf("inline rust = %d\n", @rust { 6 * 7 });
+    printf("inline go   = %d\n", @go { 6 * 7 });
+    return 0;
+}

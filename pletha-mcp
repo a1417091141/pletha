@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Pletha MCP server: let AI agents write, check, build and run .ple
+programs through structured tools instead of guessing CLI output.
+
+Run:  ./pletha-mcp        (stdio transport, JSON-RPC 2.0)
+Tools: pletha_spec, pletha_check, pletha_build, pletha_run
+"""
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PLETHA = HERE / "pletha"
+
+SPEC = """\
+Pletha: many languages in ONE .ple file, compiled to ONE executable.
+Zero glue code: @export lines are the whole cross-language interface.
+
+SYNTAX
+  @export <lang> <type> <name>(<type> <arg>, ...)   declare a function
+                                                    other blocks can call
+  @depend <lang> <package>                         declare a dependency
+  @lang <lang> ... @end                             a code block
+
+LANGUAGES: c, cpp (c++), asm (x86-64), python (py), js (javascript), lua, zig, rust (rs), go, csharp (c#, cs)
+  - c/cpp/asm: native machine code (gcc/g++)
+  - python: embedded CPython (dynamically linked libpython)
+  - js: embedded QuickJS, statically linked, NO Node APIs (no fs/http)
+  - lua: embedded Lua 5.4, statically linked, full standard library
+  - zig: native via zig build-obj; write export fn ple_x(a: i32) i32
+  - rust: native via rustc staticlib; write
+    #[no_mangle] pub extern "C" fn ple_x(a: i32) -> i32 { ... }
+    call other exports inside unsafe { }
+  - go: via cgo c-archive; write //export ple_x then
+    func ple_x(a, b C.int) C.int { return C.ple_add(a, b) }
+    (no package/import needed; compiler wraps it)
+  - csharp: .NET NativeAOT shared lib embedded into the exe;
+    write [UnmanagedCallersOnly(EntryPoint="ple_x")]
+    public static int Foo(int a) => Pletha.ple_add(a, 1);
+    call other exports via Pletha.<name>(...). Slow to compile
+    (~10s), adds ~1.1 MB. @depend csharp <NuGetPackage> works.
+TYPES at the boundary: int, double, bool, string, void
+DEPENDENCIES: @depend c zlib (pkg-config or -l), @depend python requests>=2.0
+  (checked at compile time, versions locked in <name>.lock.json).
+  --auto-deps (default in MCP/GUI) detects missing @depend lines from
+  imports/includes (zlib.h->zlib, import requests->requests,
+  PIL->Pillow, cv2->opencv-python, ...) and adds them automatically.
+  @depend js is NOT supported yet.
+TARGETS: linux (all languages), windows-x64 (c/cpp/js/lua/zig, via Zig;
+  --gui for a Windows GUI-subsystem .exe).
+
+RULES FOR AI AUTHORS
+  - Exactly one block must define main() (usually cpp).
+  - Exported JS functions: define with const name = (...) => ...;
+  - Exported Lua functions: function name(...) ... end
+  - Lua and JS blocks can call native/python/lua/js exports directly
+    by name. ALL language pairs can call each other both ways.
+  - Exported Python functions: plain def name(...): ...
+  - Native blocks see all @export declarations automatically;
+    do NOT write extern "C" declarations yourself.
+  - Python blocks can call native and JS exports directly by name
+    (they are registered as builtins), e.g. a Python tool with one
+    hot C++ function is the canonical use case.
+  - Code outside @lang blocks is an error (only @export/@depend and
+    // or # comments allowed).
+  - Hot loops in c/cpp/asm; python/js for logic. Cross-language calls
+    cost ~0.36us (python) - batch data, do not call per element.
+  - Errors report the original .ple line number.
+
+EXAMPLE
+@export c      int    ple_add(int a, int b)
+@export python int    ple_square(int x)
+@export js     string ple_greet(string name)
+
+@lang c
+int ple_add(int a, int b) { return a + b; }
+@end
+
+@lang python
+def ple_square(x):
+    return x * x
+@end
+
+@lang js
+const ple_greet = (name) => `Hello, ${name}!`;
+@end
+
+@lang cpp
+#include <iostream>
+int main() {
+    std::cout << ple_add(20, 22) << " " << ple_square(9) << "\\n";
+    std::cout << ple_greet("world") << "\\n";
+}
+@end
+"""
+
+TOOLS = [
+    {"name": "pletha_spec",
+     "description": "Get the full Pletha language spec and authoring rules. "
+                    "Call this first before writing .ple code.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "pletha_check",
+     "description": "Parse and validate .ple source without compiling. "
+                    "Returns structured JSON: languages, exports, "
+                    "dependencies, or error with line number.",
+     "inputSchema": {"type": "object", "properties": {
+         "source_code": {"type": "string", "description": "full .ple source"},
+         "target": {"type": "string", "enum": ["linux", "windows-x64"],
+                    "default": "linux"}},
+         "required": ["source_code"]}},
+    {"name": "pletha_build",
+     "description": "Compile .ple source to an executable. Returns JSON "
+                    "with output path, size, languages, or structured error.",
+     "inputSchema": {"type": "object", "properties": {
+         "source_code": {"type": "string"},
+         "output": {"type": "string", "default": "a.out"},
+         "target": {"type": "string", "enum": ["linux", "windows-x64"],
+                    "default": "linux"},
+         "release": {"type": "boolean", "default": False},
+         "gui": {"type": "boolean", "default": False}},
+         "required": ["source_code"]}},
+    {"name": "pletha_run",
+     "description": "Compile and run .ple source (linux target), capturing "
+                    "stdout and exit code. Use to verify behavior.",
+     "inputSchema": {"type": "object", "properties": {
+         "source_code": {"type": "string"},
+         "release": {"type": "boolean", "default": False}},
+         "required": ["source_code"]}},
+]
+
+
+def invoke(args: dict, check=False, run=False) -> dict:
+    with tempfile.TemporaryDirectory(prefix="pletha-mcp-") as td:
+        src = Path(td) / "main.ple"
+        src.write_text(args["source_code"], encoding="utf-8")
+        cmd = [sys.executable, str(PLETHA), str(src), "--json", "--auto-deps",
+               "--target", args.get("target", "linux")]
+        if check:
+            cmd.append("--check")
+        else:
+            out = args.get("output", "a.out")
+            if not Path(out).is_absolute():
+                out = str(Path.cwd() / out)
+            cmd += ["-o", out]
+            if args.get("release"):
+                cmd.append("--release")
+            if args.get("gui"):
+                cmd.append("--gui")
+            if run:
+                cmd.append("--run")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=180)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": {"message": "timeout (180s)",
+                                           "line": None}}
+        try:
+            result = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return {"ok": False,
+                    "error": {"message": proc.stdout + proc.stderr,
+                              "line": None}}
+        return result
+
+
+def call_tool(name: str, args: dict) -> dict:
+    if name == "pletha_spec":
+        return {"content": [{"type": "text", "text": SPEC}]}
+    if name == "pletha_check":
+        result = invoke(args, check=True)
+    elif name == "pletha_build":
+        result = invoke(args)
+    elif name == "pletha_run":
+        result = invoke(args, run=True)
+    else:
+        return {"content": [{"type": "text",
+                             "text": f"unknown tool: {name}"}],
+                "isError": True}
+    return {"content": [{"type": "text",
+                         "text": json.dumps(result, ensure_ascii=False,
+                                            indent=2)}],
+            "isError": not result.get("ok", False)}
+
+
+def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        method, rid = req.get("method"), req.get("id")
+        if rid is None:  # notification
+            continue
+        if method == "initialize":
+            result = {"protocolVersion": "2024-11-05",
+                      "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "pletha", "version": "0.21.2"}}
+        elif method == "tools/list":
+            result = {"tools": TOOLS}
+        elif method == "tools/call":
+            params = req.get("params", {})
+            result = call_tool(params.get("name", ""),
+                               params.get("arguments", {}))
+        elif method == "ping":
+            result = {}
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": rid,
+                              "error": {"code": -32601,
+                                        "message": f"unknown method {method}"}}),
+                  flush=True)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}),
+              flush=True)
+
+
+if __name__ == "__main__":
+    main()

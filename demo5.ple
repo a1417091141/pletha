@@ -1,0 +1,41 @@
+// Five languages, one file: C, Python, JavaScript, Lua, C++.
+@export c      int    ple_add(int a, int b)
+@export python int    ple_square(int x)
+@export js     int    ple_fib(int n)
+@export lua    string ple_lua_greet(string name)
+@export lua    int    ple_lua_double_add(int a, int b)
+
+@lang c
+int ple_add(int a, int b) { return a + b; }
+@end
+
+@lang python
+def ple_square(x):
+    return x * x
+@end
+
+@lang js
+const ple_fib = (n) => n < 2 ? n : ple_fib(n - 1) + ple_fib(n - 2);
+@end
+
+@lang lua
+function ple_lua_greet(name)
+  return "Hello, " .. name .. "! (from Lua)"
+end
+function ple_lua_double_add(a, b)
+  return ple_add(a, b) * 2   -- Lua calling the C function
+end
+@end
+
+@lang cpp
+#include <iostream>
+int main() {
+    std::cout << "C      : 20 + 22 = " << ple_add(20, 22) << "\n";
+    std::cout << "Python : 9 squared = " << ple_square(9) << "\n";
+    std::cout << "JS     : fib(15) = " << ple_fib(15) << "\n";
+    std::cout << ple_lua_greet("world") << "\n";
+    std::cout << "Lua->C : (3 + 4) * 2 = " << ple_lua_double_add(3, 4) << "\n";
+    std::cout << "Five languages, one program.\n";
+    return 0;
+}
+@end

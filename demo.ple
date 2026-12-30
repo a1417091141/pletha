@@ -1,0 +1,28 @@
+@lang asm
+    .globl ple_mul
+ple_mul:
+    mov %edi, %eax
+    imul %esi, %eax
+    ret
+    .section .note.GNU-stack,"",@progbits
+@end
+
+@lang c
+int ple_add(int a, int b) {
+    return a + b;
+}
+@end
+
+@lang cpp
+#include <iostream>
+
+extern "C" int ple_add(int a, int b);  // implemented in the C block
+extern "C" int ple_mul(int a, int b);  // implemented in the asm block
+
+int main() {
+    std::cout << "C   says 20 + 22 = " << ple_add(20, 22) << "\n";
+    std::cout << "asm says  6 *  7 = " << ple_mul(6, 7) << "\n";
+    std::cout << "C++ linked it all into one program.\n";
+    return 0;
+}
+@end

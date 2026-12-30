@@ -1,0 +1,30 @@
+// A Python tool with one hot function in C++.
+// Python: text logic. C++: fast counting. One file, one executable.
+@export cpp    int    ple_count_word(string text, string word)
+@export python string ple_report(string text)
+
+@lang cpp
+#include <string>
+#include <cstdio>
+#include <cstring>
+int ple_count_word(const char* text, const char* word) {
+    int count = 0; size_t wl = strlen(word);
+    for (const char* p = text; (p = strstr(p, word)); p += wl) count++;
+    return count;
+}
+int main() {
+    const char* log = "error: disk full\nok: retry\nerror: timeout\n"
+                      "ok: done\nerror: disk full\n";
+    printf("%s", ple_report(log));
+    return 0;
+}
+@end
+
+@lang python
+def ple_report(text):
+    lines = [l for l in text.splitlines() if l]
+    errors = ple_count_word(text, "error")   # calls the C++ function
+    return (f"total lines: {len(lines)}\n"
+            f"errors (counted in C++): {errors}\n"
+            f"first line: {lines[0]}\n")
+@end
