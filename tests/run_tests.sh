@@ -63,8 +63,17 @@ check "windows gui"    "PE32+ executable (GUI)" \
 check "bad language error" "unsupported language 'java'" \
   bash -c "printf '@lang java\nclass Main {}\n@end\n' > $TMP/bad.ple && \
            ./pletha $TMP/bad.ple --check 2>&1; true"
-check "python on windows rejected" "not supported" \
+check "python cross to windows needs win host" "build on Windows" \
   bash -c "./pletha demo2.ple -o $TMP/x --target windows-x64 2>&1; true"
+check "single .py file" "py single ok" \
+  bash -c "printf 'print(\"py single ok\")\n' > $TMP/a.py && \
+           ./pletha $TMP/a.py -o $TMP/apy --release --run --no-lock"
+check "single .js file" "js single ok" \
+  bash -c "printf 'console.log(\"js single ok\");\n' > $TMP/a.js && \
+           ./pletha $TMP/a.js -o $TMP/ajs --release --run --no-lock"
+check "single .rs file" "rust single ok" \
+  bash -c "printf 'fn main(){println!(\"rust single ok\");}\n' > $TMP/a.rs && \
+           ./pletha $TMP/a.rs -o $TMP/ars --release --run --no-lock"
 
 echo "----------------------------------------"
 echo "passed: $PASS, failed: $FAIL"

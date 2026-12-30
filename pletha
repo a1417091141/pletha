@@ -71,7 +71,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-VERSION = "0.21.2"
+VERSION = "0.22.0"
+HOST_WINDOWS = sys.platform == "win32"
 
 NATIVE_LANGUAGES = {
     "c": (".c", ["gcc", "-c"]),
@@ -1057,6 +1058,19 @@ static JSRuntime* pletha_js_rt = nullptr;
 static JSContext* pletha_js_ctx = nullptr;
 static const char* pletha_js_code = {json.dumps(js_code, ensure_ascii=False)};
 
+static JSValue pletha_js_console_log(JSContext* ctx, JSValueConst,
+                                     int argc, JSValueConst* argv) {{
+    for (int i = 0; i < argc; i++) {{
+        if (i) std::fputc(' ', stdout);
+        const char* s = JS_ToCString(ctx, argv[i]);
+        std::fputs(s ? s : "(null)", stdout);
+        if (s) JS_FreeCString(ctx, s);
+    }}
+    std::fputc('\\n', stdout);
+    std::fflush(stdout);
+    return JS_UNDEFINED;
+}}
+
 static void pletha_js_print_error() {{
     JSValue exc = JS_GetException(pletha_js_ctx);
     const char* s = JS_ToCString(pletha_js_ctx, exc);
@@ -1071,6 +1085,17 @@ static bool pletha_ensure_js() {{
     pletha_js_ctx = JS_NewContext(pletha_js_rt);
     {{
         JSValue global = JS_GetGlobalObject(pletha_js_ctx);
+        JSValue console = JS_NewObject(pletha_js_ctx);
+        JSValue logfn = JS_NewCFunction(pletha_js_ctx,
+            pletha_js_console_log, "log", 1);
+        JS_SetPropertyStr(pletha_js_ctx, console, "log", logfn);
+        JS_SetPropertyStr(pletha_js_ctx, console, "error",
+            JS_NewCFunction(pletha_js_ctx, pletha_js_console_log,
+                            "error", 1));
+        JS_SetPropertyStr(pletha_js_ctx, global, "console", console);
+        JS_SetPropertyStr(pletha_js_ctx, global, "print",
+            JS_NewCFunction(pletha_js_ctx, pletha_js_console_log,
+                            "print", 1));
 {chr(10).join(registrations)}
         JS_FreeValue(pletha_js_ctx, global);
     }}
@@ -1380,32 +1405,41 @@ def find_tool(env: str, name: str, patterns: list[str]) -> str | None:
 # The core compiler is small (driver + vendored QuickJS/Lua sources).
 # Heavy toolchains are optional extensions, downloaded on demand into
 # ~/.pletha/toolchain/<name>:  pletha ext install rust
+_EXE = ".exe" if HOST_WINDOWS else ""
 EXTENSIONS = {
     "zig": {
-        "desc": "Zig blocks + Windows cross-compilation",
+        "desc": "Zig blocks + C/C++ backend" + (" (required on Windows)"
+               if HOST_WINDOWS else " + Windows cross-compilation"),
         "size": "~50 MB download",
-        "url": "https://ziglang.org/download/0.17.1/"
-               "zig-x86_64-linux-0.17.1.tar.xz",
-        "bin": "zig/zig", "strip": 1,
+        "url": ("https://ziglang.org/download/0.17.1/"
+                "zig-x86_64-windows-0.17.1.zip" if HOST_WINDOWS else
+                "https://ziglang.org/download/0.17.1/"
+                "zig-x86_64-linux-0.17.1.tar.xz"),
+        "bin": f"zig/zig{_EXE}", "strip": 1,
     },
     "go": {
         "desc": "Go blocks",
         "size": "~70 MB download",
-        "url": "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz",
-        "bin": "go/bin/go", "strip": 0,
+        "url": ("https://go.dev/dl/go1.27.5.windows-amd64.zip"
+                if HOST_WINDOWS else
+                "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz"),
+        "bin": f"go/bin/go{_EXE}", "strip": 0,
     },
     "rust": {
         "desc": "Rust blocks (+ cargo for @depend rust)",
         "size": "~150 MB download",
         "url": "https://sh.rustup.rs",
-        "bin": "rust/bin/rustc", "strip": 0,
+        "bin": f"rust/bin/rustc{_EXE}", "strip": 0,
     },
     "csharp": {
         "desc": "C# blocks (.NET SDK + NativeAOT)",
         "size": "~243 MB download",
-        "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/"
-               "10.0.405/dotnet-sdk-10.0.405-linux-x64.tar.gz",
-        "bin": "csharp/dotnet", "strip": 0,
+        "url": ("https://builds.dotnet.microsoft.com/dotnet/Sdk/"
+                "10.0.405/dotnet-sdk-10.0.405-win-x64.zip"
+                if HOST_WINDOWS else
+                "https://builds.dotnet.microsoft.com/dotnet/Sdk/"
+                "10.0.405/dotnet-sdk-10.0.405-linux-x64.tar.gz"),
+        "bin": f"csharp/dotnet{_EXE}", "strip": 0,
     },
 }
 EXT_ALIASES = {"c#": "csharp", "cs": "csharp", "dotnet": "csharp",
@@ -1477,14 +1511,35 @@ def ext_install(name: str) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     print(f"downloading {name} ({info['size']}) ...")
     if name == "rust":
-        script = dest / "rustup-init.sh"
-        urllib.request.urlretrieve(info["url"], script)
+        if HOST_WINDOWS:
+            script = dest / "rustup-init.exe"
+            urllib.request.urlretrieve(
+                "https://win.rustup.rs/x86_64", script)
+            cmd = [str(script)]
+        else:
+            script = dest / "rustup-init.sh"
+            urllib.request.urlretrieve(info["url"], script)
+            cmd = ["sh", str(script)]
         env = dict(os.environ,
                    RUSTUP_HOME=str(dest / "rustup"),
                    CARGO_HOME=str(dest))
-        subprocess.run(["sh", str(script), "-y", "--profile", "minimal",
-                        "--no-modify-path"], env=env, check=True)
+        subprocess.run(cmd + ["-y", "--profile", "minimal",
+                              "--no-modify-path"], env=env, check=True)
         script.unlink()
+    elif info["url"].endswith(".zip"):
+        import zipfile
+        archive = dest / "download.zip"
+        urllib.request.urlretrieve(info["url"], archive)
+        print("extracting ...")
+        with zipfile.ZipFile(archive) as zf:
+            for m in zf.infolist():
+                name_parts = m.filename.split("/", info["strip"]) \
+                    if info["strip"] else [m.filename]
+                m.filename = name_parts[-1] if len(name_parts) > 1 \
+                    else m.filename
+                if m.filename:
+                    zf.extract(m, dest)
+        archive.unlink()
     else:
         archive = dest / "download.tar"
         urllib.request.urlretrieve(info["url"], archive)
@@ -1550,12 +1605,19 @@ def find_zig() -> str:
     which = shutil.which("zig")
     if which:
         candidates.append(Path(which))
-    candidates.append(ext_root() / "zig" / "zig")
+    candidates.append(ext_root() / "zig" / f"zig{_EXE}")
     candidates += sorted(Path.home().glob("workspace/tools/zig-*/zig"), reverse=True)
     candidates.append(Path(__file__).resolve().parent / ".pletha" / "toolchain" / "zig" / "zig")
     for cand in candidates:
         if cand.exists():
             return str(cand)
+    if HOST_WINDOWS:
+        # Zig is the C/C++ backend on Windows; fetch it on first use
+        # instead of making every Windows user run ext install first.
+        print("first run on Windows: downloading the Zig backend "
+              "extension (~50 MB, one time)...")
+        ext_install("zig")
+        return str(ext_installed("zig"))
     require_ext("zig")
     return str(ext_installed("zig"))
 
@@ -1668,8 +1730,9 @@ def resolve_depends(depends: list[Depend], target: str = "linux"):
             lock.append({"lang": dep.lang, "spec": dep.spec,
                          "resolved": "mingw", "via": f"-l{dep.spec}"})
         else:
-            probe = subprocess.run(["pkg-config", "--exists", dep.spec])
-            if probe.returncode == 0:
+            probe = (subprocess.run(["pkg-config", "--exists", dep.spec])
+                     if shutil.which("pkg-config") else None)
+            if probe is not None and probe.returncode == 0:
                 cflags = subprocess.run(["pkg-config", "--cflags", dep.spec],
                                         capture_output=True, text=True).stdout
                 libs = subprocess.run(["pkg-config", "--libs", dep.spec],
@@ -1695,16 +1758,149 @@ def run(cmd: list[str], env: dict | None = None,
 
 
 def python_flags(flag: str) -> list[str]:
+    if HOST_WINDOWS:
+        # No python3-config on Windows; the running interpreter knows
+        # where its headers and import library live. The bundled
+        # pletha.exe distribution ships both next to python.exe.
+        import sysconfig
+        if flag == "--includes":
+            inc = sysconfig.get_paths()["include"]
+            return [f"-I{inc}"]
+        return []
     out = subprocess.run(["python3-config", flag], capture_output=True, text=True)
     if out.returncode != 0:
         sys.exit("error: python3-config failed; Python development files are required")
     return shlex.split(out.stdout.strip())
 
 
+def python_link_flags() -> list[str]:
+    if HOST_WINDOWS:
+        import sysconfig
+        base = Path(sysconfig.get_config_var("installed_base")
+                    or sys.base_prefix)
+        libdir = base / "libs"
+        ver = f"{sys.version_info.major}{sys.version_info.minor}"
+        return [f"-L{libdir}", f"-lpython{ver}"]
+    out = subprocess.run(["python3-config", "--embed", "--ldflags"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit("error: python3-config --embed --ldflags failed")
+    return shlex.split(out.stdout.strip())
+
+
+SINGLE_FILE_LANGUAGES = {
+    ".c": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
+    ".s": "asm", ".py": "python", ".js": "js", ".mjs": "js",
+    ".lua": "lua", ".zig": "zig", ".rs": "rust", ".go": "go",
+    ".cs": "csharp",
+}
+
+
+def wrap_single_file(suffix: str, text: str) -> str:
+    """Wrap a plain single-language source file as a .ple program.
+
+    Pletha already drives every toolchain, so `pletha main.py`,
+    `pletha app.go`, `pletha Program.cs` etc. compile to a standalone
+    executable too. Script languages get a ple_entry shim whose call
+    triggers interpreter init (running top-level code); Rust/Go/Zig/
+    C# mains are renamed/wrapped behind the same entry point.
+    """
+    lang = SINGLE_FILE_LANGUAGES[suffix]
+    entry_c = "@lang c\nint main() { return ple_entry(); }\n@end\n"
+    if lang in ("c", "cpp", "asm"):
+        return f"@lang {lang}\n{text}\n@end\n"
+    if lang == "python":
+        return ("@export python int ple_entry()\n@lang python\n" + text +
+                "\ndef ple_entry():\n"
+                "    import sys; sys.stdout.flush(); sys.stderr.flush()\n"
+                "    return 0\n@end\n" + entry_c)
+    if lang == "js":
+        shim = ("globalThis.console = globalThis.console || "
+                "{log: (...a) => print(...a), "
+                "error: (...a) => print(...a)};\n")
+        return ("@export js int ple_entry()\n@lang js\n" + shim + text +
+                "\nfunction ple_entry() { return 0; }\n@end\n" + entry_c)
+    if lang == "lua":
+        return ("@export lua int ple_entry()\n@lang lua\n" + text +
+                "\nfunction ple_entry() return 0 end\n@end\n" + entry_c)
+    if lang == "zig":
+        m = re.search(r"pub fn main\(\)\s*(!?\w+)?", text)
+        if not m:
+            sys.exit("error: .zig file needs a `pub fn main()` entry point")
+        ret = m.group(1) or "void"
+        # pub fn main would emit _start and clash with the C runtime.
+        text = re.sub(r"pub fn main\(", "fn ple_zig_main(", text, count=1)
+        call = ("ple_zig_main() catch return 1;" if ret.startswith("!")
+                else "ple_zig_main();")
+        return ("@export zig int ple_entry()\n@lang zig\n" + text +
+                f"\nexport fn ple_entry() i32 {{ {call} return 0; }}\n"
+                "@end\n" + entry_c)
+    if lang == "rust":
+        if not re.search(r"\bfn main\s*\(", text):
+            sys.exit("error: .rs file needs a `fn main()` entry point")
+        text = re.sub(r"\bfn main\s*\(", "fn ple_rs_main(", text, count=1)
+        return ("@export rust int ple_entry()\n@lang rust\n" + text +
+                "\n#[no_mangle]\npub extern \"C\" fn ple_entry() -> i32 "
+                "{ ple_rs_main(); 0 }\n@end\n" + entry_c)
+    if lang == "go":
+        if not re.search(r"\bfunc main\s*\(", text):
+            sys.exit("error: .go file needs a `func main()` entry point")
+        text = re.sub(r"^\s*package\s+\w+\s*$", "", text,
+                      count=1, flags=re.M)
+        text = re.sub(r"\bfunc main\s*\(", "func ple_go_main(", text,
+                      count=1)
+        return ("@export go int ple_entry()\n@lang go\n" + text +
+                "\n//export ple_entry\nfunc ple_entry() C.int "
+                "{ ple_go_main(); return 0 }\n@end\n" + entry_c)
+    if lang == "csharp":
+        m = re.search(r"class\s+(\w+)[^{]*\{(?:[^{}]|\{[^{}]*\})*?"
+                      r"static\s+(?:void|int)\s+Main\s*\(", text, re.S)
+        if m:
+            cls = m.group(1)
+            text = re.sub(r"(?<!public )(?<!public\s)static(\s+(?:void|int)\s+Main\s*\()",
+                          r"public static\1", text, count=1)
+            text = re.sub(rf"(?<!public )class\s+{cls}\b",
+                          f"public class {cls}", text, count=1)
+            body = text + (
+                "\npublic static class PlethaEntry {\n"
+                "    [System.Runtime.InteropServices."
+                "UnmanagedCallersOnly(EntryPoint = \"ple_entry\")]\n"
+                f"    public static int Entry() {{ {cls}.Main("
+                "System.Array.Empty<string>()); return 0; }\n}\n")
+            # Main may be parameterless; retry shape is handled by
+            # the compiler error if so (documented limitation).
+            if re.search(r"static\s+(?:void|int)\s+Main\s*\(\s*\)", text):
+                body = body.replace(
+                    f"{cls}.Main(System.Array.Empty<string>())",
+                    f"{cls}.Main()")
+        else:
+            # Top-level statements: lift usings, wrap the rest.
+            usings = re.findall(r"^\s*using\s+[\w.]+\s*;\s*$", text, re.M)
+            rest = re.sub(r"^\s*using\s+[\w.]+\s*;\s*$", "", text,
+                          flags=re.M)
+            body = ("\n".join(usings) +
+                    "\npublic static class PlethaEntry {\n"
+                    "    [System.Runtime.InteropServices."
+                    "UnmanagedCallersOnly(EntryPoint = \"ple_entry\")]\n"
+                    "    public static int Entry() {\n" + rest +
+                    "\n        return 0;\n    }\n}\n")
+        return ("@export csharp int ple_entry()\n@lang csharp\n" + body +
+                "\n@end\n" + entry_c)
+    sys.exit(f"error: unsupported source type {suffix}")
+
+
 def build(args) -> dict:
     """Compile (or check) one .ple file; returns a result dict."""
     source = Path(args.source)
     text = source.read_text(encoding="utf-8")
+    suffix = source.suffix.lower()
+    if suffix != ".ple":
+        if suffix not in SINGLE_FILE_LANGUAGES:
+            sys.exit(
+                f"error: unsupported source type {suffix or '(none)'}; "
+                "pletha compiles .ple plus single-language files: " +
+                ", ".join(sorted(SINGLE_FILE_LANGUAGES)))
+        text = wrap_single_file(suffix, text)
     exports, blocks, depends = parse(text)
     auto_added: list[Depend] = []
     if getattr(args, "auto_deps", False) or getattr(args, "write_deps", False):
@@ -1730,12 +1926,16 @@ def build(args) -> dict:
                       f"into {source}")
     langs = sorted({b.lang for b in blocks})
     windows = args.target == "windows-x64"
+    if HOST_WINDOWS and not windows:
+        sys.exit("error: --target linux from a Windows host is not "
+                 "supported yet; omit --target to build a Windows .exe")
     zig = find_zig() if (windows or any(
         b.lang in ZIG_LANGUAGES for b in blocks)) else None
-    if windows and any(b.lang in PYTHON_LANGUAGES for b in blocks):
-        sys.exit("error: Python blocks are not supported for --target "
-                 "windows-x64 yet (needs the Windows Python embeddable "
-                 "package); C, C++ and JavaScript work")
+    if windows and not HOST_WINDOWS and any(
+            b.lang in PYTHON_LANGUAGES for b in blocks):
+        sys.exit("error: Python blocks for --target windows-x64 need "
+                 "the Windows Python development files; build on "
+                 "Windows with pletha.exe, or use C/C++/JS/Lua here")
     if windows and any(b.lang in RUST_LANGUAGES | GO_LANGUAGES
                        | CSHARP_LANGUAGES
                        for b in blocks):
@@ -1832,6 +2032,8 @@ def build(args) -> dict:
                    f"-femit-bin={obj}"]
             if windows:
                 cmd += ["-target", "x86_64-windows-gnu"]
+            else:
+                cmd += ["-fPIC"]
             run(cmd)
             objects.append(str(obj))
 
@@ -1979,8 +2181,18 @@ def build(args) -> dict:
                 '  </PropertyGroup>\n'
                 + (f'  <ItemGroup>\n{pkg}  </ItemGroup>\n' if pkg else '')
                 + '</Project>\n', encoding="utf-8")
-            code = declarations_for(exports, "csharp") + "\n".join(
-                b.code for b in cs_blocks)
+            user_code = "\n".join(b.code for b in cs_blocks)
+            # Hoist user `using` lines above the injected declarations,
+            # which contain types (usings must come first in C#).
+            usings = []
+            for u in re.findall(r"^\s*using\s+[\w.]+\s*;\s*$",
+                                user_code, re.M):
+                if u.strip() not in usings:
+                    usings.append(u.strip())
+            user_code = re.sub(r"^\s*using\s+[\w.]+\s*;\s*$", "",
+                               user_code, flags=re.M)
+            code = ("\n".join(usings) + "\n" +
+                    declarations_for(exports, "csharp") + user_code)
             (proj / "lib.cs").write_text(code, encoding="utf-8")
             env = dict(os.environ,
                        DOTNET_CLI_TELEMETRY_OPTOUT="1",
@@ -2046,14 +2258,10 @@ def build(args) -> dict:
             src = workdir / "bridge_python.cpp"
             obj = workdir / "bridge_python.o"
             src.write_text(python_bridge(exports, code), encoding="utf-8")
-            run(["g++", "-c", *compile_flags, *python_flags("--includes"),
+            run([*cxx, "-c", *compile_flags, *python_flags("--includes"),
                  str(src), "-o", str(obj)])
             objects.append(str(obj))
-            out = subprocess.run(["python3-config", "--embed", "--ldflags"],
-                                 capture_output=True, text=True)
-            if out.returncode != 0:
-                sys.exit("error: python3-config --embed --ldflags failed")
-            extra_link = shlex.split(out.stdout.strip())
+            extra_link += python_link_flags()
 
         # JavaScript blocks become one embedded-QuickJS bridge.
         if js_blocks:
@@ -2090,6 +2298,23 @@ def build(args) -> dict:
         if tmp_ctx:
             tmp_ctx.cleanup()
 
+    if python_blocks and HOST_WINDOWS:
+        # Ship the Python DLL next to the .exe so it runs anywhere.
+        import sysconfig
+        ver = f"{sys.version_info.major}{sys.version_info.minor}"
+        cands = [Path(sys.base_prefix), Path(sys.prefix),
+                 Path(__file__).resolve().parent / "python"]
+        outdir = Path(args.output).resolve().parent
+        for name in (f"python{ver}.dll", f"python{ver}.zip"):
+            for base in cands:
+                srcf = base / name
+                if srcf.exists():
+                    dest = outdir / name
+                    if dest.resolve() != srcf.resolve():
+                        shutil.copy(srcf, dest)
+                        print(f"note: copied {name} next to {args.output} "
+                              "(Python runtime)")
+                    break
     size = Path(args.output).stat().st_size
     human = f"{size / 1024:.1f} KB" if size < 1024 * 1024 else f"{size / 1024 / 1024:.2f} MB"
     mode = "release" if args.release else "debug"
@@ -2113,12 +2338,13 @@ def build(args) -> dict:
         print(f"lock: {lock_path}")
     info.update({"output": args.output, "size_bytes": size,
                  "mode": mode})
-    if args.run and windows:
+    if args.run and windows and not HOST_WINDOWS:
         print("note: --run skipped; a Windows .exe cannot run on Linux "
               "without Wine")
     elif args.run:
         print(f"--- running {args.output} ---", flush=True)
-        exe = args.output if "/" in args.output else f"./{args.output}"
+        exe = (args.output if ("/" in args.output or "\\" in args.output)
+               else str(Path.cwd() / args.output))
         if getattr(args, "json", False):
             proc = subprocess.run([exe], capture_output=True, text=True)
             info["stdout"] = proc.stdout
@@ -2136,8 +2362,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Compile a multi-language .ple file into one executable")
     parser.add_argument("source", help="input .ple file")
-    parser.add_argument("-o", "--output", default="a.out",
-                        help="output executable (default: a.out)")
+    parser.add_argument("-o", "--output",
+                        default="a.exe" if HOST_WINDOWS else "a.out",
+                        help="output executable (default: "
+                             + ("a.exe" if HOST_WINDOWS else "a.out") + ")")
     parser.add_argument("--run", action="store_true",
                         help="run the program right after compiling")
     parser.add_argument("--release", action="store_true",
@@ -2146,9 +2374,9 @@ def main() -> None:
     parser.add_argument("--keep-generated", metavar="DIR",
                         help="write generated sources to DIR instead of a temp dir")
     parser.add_argument("--target", choices=["linux", "windows-x64"],
-                        default="linux",
-                        help="build target (default: linux); windows-x64 "
-                             "cross-compiles a Windows .exe via Zig")
+                        default="windows-x64" if HOST_WINDOWS else "linux",
+                        help="build target (default: this machine); "
+                             "windows-x64 builds a Windows .exe via Zig")
     parser.add_argument("--gui", action="store_true",
                         help="Windows only: GUI subsystem, no console window")
     parser.add_argument("--no-lock", action="store_true",

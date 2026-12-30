@@ -1,7 +1,8 @@
 # Pletha — one file, many languages, zero glue
 
-A single-file polyglot compiler prototype. Write C, C++, assembly and
-Python in one `.ple` file, compile to one executable with one command:
+A single-file polyglot compiler. Write C, C++, assembly, Python,
+JavaScript, Lua, Zig, Rust, Go and C# in one `.ple` file, compile to
+one executable with one command:
 
 ```sh
 ./pletha demo2.ple -o demo2 --run
@@ -27,17 +28,32 @@ conversion (int / double / bool / string) are generated for you.
 Compiler errors point back to `.ple` line numbers (`#line`), and
 `--keep-generated DIR` shows every generated file — no magic.
 
-## Install the lightweight core
+## Windows
 
-The core package (`dist/pletha-0.21.2-core.tar.gz`, about 0.8 MB)
+Download `pletha-0.22.0-windows-x64.zip` from Releases, unzip, and run:
+
+```bat
+pletha.exe examples\chain.ple --release --run
+```
+
+No Python or compiler installation needed: the zip bundles CPython,
+and the Zig C/C++ backend downloads itself as an extension on first
+compile (~50 MB, one time). C, C++, Python, JavaScript, Lua and Zig
+blocks work natively on Windows; the Python DLL is copied next to
+your `.exe`. You can also build the Windows distribution yourself
+from this source tree on any OS: `python3 packaging/build_windows.py`.
+
+## Install the lightweight core (Linux)
+
+The core package (`dist/pletha-0.22.0-core.tar.gz`, about 0.8 MB)
 contains the compiler, MCP server, GUI, examples and the vendored
 QuickJS/Lua sources. It needs Python 3 and gcc/g++ for the six core
 languages (C, C++, assembly, Python, JavaScript, Lua); Zig, Go, Rust
 and C# toolchains are optional extensions.
 
 ```sh
-tar -xzf pletha-0.21.2-core.tar.gz
-cd pletha-0.21.2
+tar -xzf pletha-0.22.0-core.tar.gz
+cd pletha-0.22.0
 ./install.sh
 pletha examples/chain.ple --release --run
 pletha ext list
@@ -46,7 +62,7 @@ pletha ext list
 `install.sh` puts the core in `~/.local/share/pletha` and links
 `pletha`, `pletha-mcp` and `pletha-gui` into `~/.local/bin`.
 
-## Current state (v0.21.2)
+## Current state (v0.22.0)
 
 - Languages: C, C++, assembly (native, linked via C ABI),
   Python (CPython embedded, dynamically linked),
@@ -84,7 +100,11 @@ pletha ext list
   Lightweight core + extensions: `pletha ext list/install/remove`
   downloads heavy toolchains (zig/go/rust/csharp) into
   ~/.pletha/toolchain on demand; core needs none of them.
-  Test suite: `tests/run_tests.sh` (23 checks).
+  Test suite: `tests/run_tests.sh` (26 checks).
+- Single-language files compile too: `pletha main.py`, `pletha app.go`,
+  `pletha Program.cs`, `pletha main.rs` (also .c/.cpp/.js/.lua/.zig/.s)
+  each produce one standalone executable, since every toolchain is
+  already integrated. The GUI compiles whatever file is open.
 - Types across the boundary: `int`, `double`, `bool`, `string`, `void`
 - `--run` compile-and-run, `--keep-generated` for transparency
 - `--release` size optimization (-Os, LTO, gc-sections, strip);
@@ -114,8 +134,10 @@ GUI subsystem (no console window).
 - `demo-win.ple` -> `demo-win.exe` (console, 1.29 MB release)
 - `gui-win.ple` -> `gui-win.exe` (Win32 GUI, 1.14 MB release)
 
-Both verified as PE32+ x86-64 executables with the correct subsystem;
-not yet run on a real Windows machine or Wine.
+Both verified as PE32+ x86-64 executables with the correct subsystem.
+The native Windows compiler itself (see above) is verified on a real
+Windows machine: it compiled and ran the five-language `chain.ple`
+(C + C++ + JavaScript + Lua + Python) end to end.
 
 ## AI interface
 

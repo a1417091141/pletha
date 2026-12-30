@@ -199,7 +199,7 @@ def main() -> None:
         if method == "initialize":
             result = {"protocolVersion": "2024-11-05",
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "pletha", "version": "0.21.2"}}
+                      "serverInfo": {"name": "pletha", "version": "0.22.0"}}
         elif method == "tools/list":
             result = {"tools": TOOLS}
         elif method == "tools/call":

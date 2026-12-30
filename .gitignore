@@ -25,3 +25,10 @@ vendor/lua/*.o
 /rustgo
 /tool
 /zigdemo
+.dsh*.py
+HANDOFF.md
+a.out
+*.o
+*.o.d
+.obj/
+output/

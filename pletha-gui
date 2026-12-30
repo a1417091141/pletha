@@ -1,173 +1,1108 @@
 #!/usr/bin/env python3
-"""Pletha Playground: a local web GUI on top of the pletha CLI.
+"""Pletha Playground: multi-function local web GUI on top of the pletha CLI.
 
-The compiler stays CLI-first (AI agents, scripts, CI); this is the
-human-facing companion: edit one .ple file, check/build/run in the
-browser. Binds to 127.0.0.1 only.
+Edit one .ple file (line numbers + syntax highlight), insert language
+templates, check/build/run, download the built program, manage toolchain
+extensions. Single file, Python stdlib only, binds 127.0.0.1 only.
+Works on Linux and Windows (pletha-gui.exe).
 
-Run:  ./pletha-gui [--port 8765]   then open http://127.0.0.1:8765
+Run:  ./pletha-gui [--port 8765] [--no-open]
 """
 import argparse
 import json
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
-EXAMPLES = ["csharp.ple", "deps2.ple", "rustgo.ple", "zig.ple", "bare.ple", "mixed.ple", "lists.ple", "chain.ple", "demo5.ple", "demo4.ple", "tool.ple", "bench.ple", "demo3.ple",
-            "demo-win.ple", "gui-win.ple"]
+DEFAULT_TARGET = "windows-x64" if sys.platform == "win32" else "linux"
+# Most useful first; anything else found on disk is appended.
+EXAMPLE_ORDER = ["chain.ple", "bare.ple", "mixed.ple", "lists.ple",
+                 "tool.ple", "demo5.ple", "demo4.ple", "demo3.ple",
+                 "demo2.ple", "demo.ple", "demo-win.ple", "gui-win.ple",
+                 "gui.ple", "zig.ple", "rustgo.ple", "deps2.ple",
+                 "csharp.ple", "mixed2.ple", "bench.ple"]
 
-PAGE = """<!DOCTYPE html>
-<html lang="zh"><head><meta charset="utf-8">
-<title>Pletha Playground</title>
+# Build artifacts land in ./output next to pletha-gui itself, so the
+# user can find the program (and its Python DLL) without downloading.
+ARTIFACT = {"path": None, "name": None}
+ARTIFACT_DIR = HERE / "output"
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="zh" class="dark"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pletha Playground — 单文件多语言编译器</title>
 <style>
-  * { box-sizing: border-box; margin: 0; }
-  body { font-family: system-ui, sans-serif; background: #14161a;
-         color: #e6e6e6; height: 100vh; display: flex; flex-direction: column; }
-  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
-           background: #1c1f26; border-bottom: 1px solid #2c3038; flex-wrap: wrap; }
-  header h1 { font-size: 17px; } header h1 span { color: #8ab4f8; }
-  select, button { background: #262a33; color: #e6e6e6; border: 1px solid #3a3f4a;
-                   border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
-  button:hover { background: #31363f; }
-  button.primary { background: #2b5ea7; border-color: #2b5ea7; }
-  label { font-size: 13px; color: #aab; display: flex; gap: 5px; align-items: center; }
-  main { flex: 1; display: flex; min-height: 0; }
-  #editor { flex: 3; background: #101216; color: #d6deeb; border: 0; outline: 0;
-            padding: 14px; font: 13.5px/1.55 ui-monospace, Consolas, monospace;
-            resize: none; tab-size: 4; }
-  #side { flex: 2; display: flex; flex-direction: column; border-left: 1px solid #2c3038; }
-  #status { padding: 8px 14px; font-size: 12.5px; color: #9fb3c8;
-            border-bottom: 1px solid #2c3038; min-height: 34px; }
-  #out { flex: 1; padding: 14px; overflow: auto; white-space: pre-wrap;
-         font: 13px/1.55 ui-monospace, Consolas, monospace; }
-  .err { color: #ff8a80; } .ok { color: #9ccc65; }
-</style></head><body>
-<header>
-  <h1>Pletha <span>Playground</span></h1>
-  <select id="example"></select>
-  <select id="target"><option value="linux">Linux</option>
-    <option value="windows-x64">Windows x64 (.exe)</option></select>
-  <label><input type="checkbox" id="release" checked> release</label>
-  <button onclick="act('check')">Check</button>
-  <button onclick="act('build')">Build</button>
-  <button class="primary" onclick="act('run')">▶ Run</button>
+  :root{
+    --bg-base:#1a1b26; --bg-mantle:#16161e; --bg-crust:#13131a;
+    --bg-surface:#24283b; --bg-hover:#292e42; --bg-active:#2f3549;
+    --border:#2a2e3f; --border-subtle:rgba(255,255,255,.06);
+    --text-main:#c0caf5; --text-muted:#787c99; --text-dim:#565f89;
+    --accent:#7aa2f7; --accent-soft:rgba(122,162,247,.14);
+    --green:#9ece6a; --yellow:#e0af68; --red:#f7768e;
+    --purple:#bb9af7; --cyan:#7dcfff; --orange:#ff9e64;
+    --line-highlight:rgba(122,162,247,.07);
+    --scrollbar:rgba(120,124,153,.28); --scrollbar-hover:rgba(120,124,153,.48);
+    --shadow-modal:0 24px 64px rgba(0,0,0,.55);
+  }
+  html.light{
+    --bg-base:#ffffff; --bg-mantle:#f6f7fb; --bg-crust:#eef0f6;
+    --bg-surface:#e8ebf5; --bg-hover:#e4e7f2; --bg-active:#dce1f0;
+    --border:#dfe3ee; --border-subtle:rgba(0,0,0,.06);
+    --text-main:#24283b; --text-muted:#5c637a; --text-dim:#8c93ab;
+    --accent:#3d59a1; --accent-soft:rgba(61,89,161,.1);
+    --green:#485e30; --yellow:#8f5e15; --red:#8c4351;
+    --purple:#5a4a78; --cyan:#0f4b6e; --orange:#965027;
+    --line-highlight:rgba(61,89,161,.06);
+    --scrollbar:rgba(92,99,122,.24); --scrollbar-hover:rgba(92,99,122,.42);
+    --shadow-modal:0 24px 64px rgba(15,23,42,.18);
+  }
+  *{box-sizing:border-box;margin:0}
+  html,body{height:100%;overflow:hidden;background:var(--bg-crust);
+    color:var(--text-main);
+    font-family:Inter,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  body{display:flex;flex-direction:column}
+  .mono{font-family:"JetBrains Mono","Cascadia Code",ui-monospace,Consolas,monospace}
+  ::-webkit-scrollbar{width:8px;height:8px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:var(--scrollbar);border-radius:999px;
+    border:2px solid transparent;background-clip:content-box}
+  ::-webkit-scrollbar-thumb:hover{background:var(--scrollbar-hover);
+    background-clip:content-box}
+  button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+  button:disabled{opacity:.45;cursor:wait}
+  select,input[type=text]{background:var(--bg-base);color:var(--text-main);
+    border:1px solid var(--border);border-radius:7px;padding:4px 8px;
+    font-size:12px;outline:none}
+  select:focus,input[type=text]:focus{border-color:var(--accent)}
+
+  /* ---------- top bar ---------- */
+  header.top{height:44px;flex:0 0 44px;display:flex;align-items:center;
+    justify-content:space-between;padding:0 12px;gap:12px;
+    background:var(--bg-mantle);border-bottom:1px solid var(--border)}
+  .dots{display:flex;gap:8px}
+  .dots span{width:12px;height:12px;border-radius:50%}
+  .menu{display:flex;align-items:center;gap:2px;font-size:12px;
+    color:var(--text-muted)}
+  .menu button{padding:4px 8px;border-radius:6px;color:var(--text-muted)}
+  .menu button:hover{background:var(--bg-hover);color:var(--text-main)}
+  .menu .brand{font-weight:700;color:var(--text-main);font-size:13px}
+  .menu .brand b{color:var(--accent)}
+  #cmdBtn{display:flex;align-items:center;justify-content:space-between;
+    gap:12px;width:min(384px,38vw);height:28px;padding:0 12px;
+    border-radius:8px;border:1px solid var(--border);
+    background:var(--bg-base);color:var(--text-muted);font-size:12px}
+  #cmdBtn:hover{border-color:var(--accent)}
+  kbd{padding:1px 6px;font-size:10px;border-radius:4px;
+    border:1px solid var(--border);background:var(--bg-surface);
+    color:var(--text-muted);font-family:inherit}
+  .top-right{display:flex;align-items:center;gap:6px}
+  #runBtn{display:flex;align-items:center;gap:6px;height:28px;padding:0 12px;
+    border-radius:8px;background:var(--green);color:#16161e;
+    font-size:12px;font-weight:600}
+  #runBtn:hover{filter:brightness(1.1)}
+  .icon-btn{display:flex;align-items:center;justify-content:center;
+    width:28px;height:28px;border-radius:8px;border:1px solid var(--border);
+    color:var(--text-main)}
+  .icon-btn:hover{background:var(--bg-hover)}
+  .icon-btn svg,.activity-btn svg{width:18px;height:18px}
+
+  /* ---------- workspace ---------- */
+  #work{flex:1;display:flex;min-height:0}
+  #activity{width:48px;flex:0 0 48px;display:flex;flex-direction:column;
+    align-items:center;justify-content:space-between;padding:8px 0;
+    background:var(--bg-mantle);border-right:1px solid var(--border)}
+  .activity-btn{position:relative;width:100%;height:40px;display:flex;
+    align-items:center;justify-content:center;color:var(--text-muted)}
+  .activity-btn:hover{color:var(--text-main)}
+  .activity-btn.active{color:var(--text-main)}
+  .activity-btn.active::before{content:"";position:absolute;left:0;top:8px;
+    bottom:8px;width:2.5px;border-radius:0 3px 3px 0;background:var(--accent)}
+  #sidebar{width:240px;flex:0 0 240px;display:flex;flex-direction:column;
+    background:var(--bg-mantle);border-right:1px solid var(--border);
+    min-height:0}
+  .side-head{height:36px;flex:0 0 36px;padding:0 12px;display:flex;
+    align-items:center;justify-content:space-between;font-size:11px;
+    font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+    color:var(--text-muted)}
+  .side-head button{padding:4px;border-radius:6px;color:var(--text-muted);
+    display:flex}
+  .side-head button:hover{background:var(--bg-hover);color:var(--text-main)}
+  .side-head svg{width:14px;height:14px}
+  .panel{display:none;flex-direction:column;flex:1;min-height:0}
+  .panel.on{display:flex}
+  #fileList{overflow-y:auto;padding:0 6px 10px;font-size:13px;
+    max-height:38%}
+  #folderList{flex:1;overflow-y:auto;padding:0 6px 10px;font-size:13px;
+    min-height:80px}
+  #folderPath{padding:2px 12px 8px;font-size:11px;color:var(--text-dim);
+    word-break:break-all;line-height:1.5}
+  .side-sub{padding:8px 12px 4px;font-size:11px;font-weight:600;
+    letter-spacing:.08em;text-transform:uppercase;color:var(--text-muted);
+    border-top:1px solid var(--border-subtle)}
+  .file-item .fdot{width:7px;height:7px;border-radius:2px;flex:0 0 7px;
+    background:var(--yellow)}
+  .file-item.dimfile{opacity:.45;cursor:default}
+  .file-item{display:flex;align-items:center;gap:8px;padding:5px 8px;
+    border-radius:6px;cursor:pointer;color:var(--text-muted);
+    white-space:nowrap}
+  .file-item:hover{background:var(--bg-hover);color:var(--text-main)}
+  .file-item.active{background:var(--accent-soft);color:var(--text-main)}
+  .file-item .dot{width:7px;height:7px;border-radius:2px;flex:0 0 7px;
+    background:var(--purple)}
+  .side-actions{display:flex;gap:6px;padding:10px 12px;
+    border-top:1px solid var(--border-subtle)}
+  .side-actions button{flex:1;padding:6px 0;border-radius:7px;
+    border:1px solid var(--border);font-size:12px;color:var(--text-main)}
+  .side-actions button:hover{background:var(--bg-hover)}
+  .panel .pad{padding:12px;overflow-y:auto}
+  #searchInput{width:100%;padding:6px 10px;border-radius:8px}
+  #searchResults{margin-top:12px;font-size:12px;color:var(--text-muted);
+    display:flex;flex-direction:column;gap:2px}
+  .hit{padding:5px 8px;border-radius:6px;cursor:pointer;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis}
+  .hit:hover{background:var(--bg-hover);color:var(--text-main)}
+  .ext{padding:10px;border:1px solid var(--border);border-radius:8px;
+    background:var(--bg-base);margin-bottom:8px;font-size:12px}
+  .ext .row{display:flex;align-items:center;justify-content:space-between}
+  .ext b{font-size:12.5px}
+  .ext .desc{color:var(--text-muted);font-size:11px;margin-top:3px;
+    line-height:1.5}
+  .ext .state{color:var(--yellow);font-size:11px}
+  .ext .state.ok{color:var(--green)}
+  .ext button{padding:3px 10px;border-radius:6px;
+    border:1px solid var(--border);font-size:11px}
+  .ext button:hover{background:var(--bg-hover)}
+  .dim{color:var(--text-muted);font-size:12px}
+
+  /* ---------- editor column ---------- */
+  main{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+  #upper{flex:1;display:flex;min-height:0}
+  #editorCol{flex:1;display:flex;flex-direction:column;min-width:0;
+    background:var(--bg-base)}
+  #tabs{height:36px;flex:0 0 36px;display:flex;align-items:stretch;
+    background:var(--bg-mantle);border-bottom:1px solid var(--border);
+    overflow-x:auto}
+  .tab{display:flex;align-items:center;gap:8px;padding:0 14px;font-size:12.5px;
+    color:var(--text-main);background:var(--bg-base);
+    border-right:1px solid var(--border);box-shadow:inset 0 2px 0 var(--accent)}
+  .tab .dot{width:7px;height:7px;border-radius:2px;background:var(--purple)}
+  #crumbs{height:28px;flex:0 0 28px;padding:0 16px;display:flex;
+    align-items:center;gap:6px;font-size:11px;color:var(--text-muted);
+    border-bottom:1px solid var(--border-subtle)}
+  #toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+    padding:7px 12px;background:var(--bg-mantle);
+    border-bottom:1px solid var(--border);font-size:12px;
+    color:var(--text-muted)}
+  #toolbar label{display:flex;align-items:center;gap:5px}
+  #toolbar input[type=checkbox]{accent-color:var(--accent)}
+  .tool-btn{padding:5px 12px;border-radius:7px;border:1px solid var(--border);
+    color:var(--text-main);font-size:12px}
+  .tool-btn:hover{background:var(--bg-hover)}
+  a.dl{color:var(--accent);font-weight:600;text-decoration:none;
+    border:1px solid var(--accent);border-radius:7px;padding:4px 10px;
+    font-size:12px}
+  #editorWrap{flex:1;display:flex;min-height:0;position:relative;
+    background:var(--bg-base)}
+  #gutter{flex:0 0 48px;width:48px;max-width:48px;padding:12px 12px 40px 0;
+    text-align:right;color:var(--text-dim);overflow:hidden;
+    white-space:pre;user-select:none;font-size:12.5px;line-height:1.65}
+  #codeBox{position:relative;flex:1;min-width:0}
+  #activeLine{position:absolute;left:0;right:0;height:calc(13.5px*1.65);
+    background:var(--line-highlight);border-left:2px solid var(--accent);
+    pointer-events:none;transition:top .06s ease-out}
+  #hl,#editor{position:absolute;inset:0;padding:12px 16px 40px 12px;margin:0;
+    font-size:13.5px;line-height:1.65;tab-size:4;white-space:pre;
+    overflow:auto}
+  #hl{color:var(--text-main);pointer-events:none}
+  #editor{background:transparent;color:transparent;
+    caret-color:var(--accent);border:0;outline:0;resize:none}
+  #editor::selection{background:rgba(122,162,247,.28)}
+  .tk-dir{color:var(--purple);font-weight:600}
+  .tk-lang{color:var(--cyan);font-weight:600}
+  .tk-ple{color:var(--accent)}
+  .tk-str{color:var(--green)}
+  .tk-com{color:var(--text-dim);font-style:italic}
+  .tk-num{color:var(--orange)}
+
+  /* ---------- output pane ---------- */
+  #outPane{width:42%;max-width:600px;min-width:280px;flex:0 0 auto;
+    display:flex;flex-direction:column;background:var(--bg-base);
+    border-left:1px solid var(--border)}
+  #outHead{height:36px;flex:0 0 36px;padding:0 12px;display:flex;
+    align-items:center;justify-content:space-between;
+    background:var(--bg-mantle);border-bottom:1px solid var(--border);
+    font-size:12px;font-weight:500}
+  #outHead .left{display:flex;align-items:center;gap:8px}
+  #outHead .live{width:8px;height:8px;border-radius:50%;background:var(--green)}
+  #status{padding:8px 12px;font-size:12px;color:var(--text-muted);
+    border-bottom:1px solid var(--border-subtle);min-height:34px;
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  #out{flex:1;padding:12px 14px;overflow:auto;white-space:pre-wrap;
+    word-break:break-word;font-size:12.5px;line-height:1.65;
+    color:var(--text-main)}
+  .err{color:var(--red)} .ok{color:var(--green)}
+
+  /* ---------- status bar ---------- */
+  footer{height:24px;flex:0 0 24px;padding:0 12px;display:flex;
+    align-items:center;justify-content:space-between;font-size:11px;
+    background:var(--bg-mantle);border-top:1px solid var(--border);
+    color:var(--text-muted)}
+  footer .grp{display:flex;align-items:center;gap:14px}
+  #statusLang{color:var(--accent)}
+
+  /* ---------- command palette ---------- */
+  #palette{display:none;position:fixed;inset:0;z-index:50;
+    align-items:flex-start;justify-content:center;padding:80px 16px 0;
+    background:rgba(0,0,0,.45);backdrop-filter:blur(4px)}
+  #palette.on{display:flex}
+  .palette-box{width:100%;max-width:512px;border-radius:12px;
+    border:1px solid var(--border);background:var(--bg-mantle);
+    box-shadow:var(--shadow-modal);overflow:hidden;
+    animation:modalIn .16s cubic-bezier(.16,1,.3,1)}
+  @keyframes modalIn{from{opacity:0;transform:translateY(-10px) scale(.98)}
+    to{opacity:1;transform:none}}
+  .palette-in{display:flex;align-items:center;gap:8px;padding:10px 14px;
+    border-bottom:1px solid var(--border)}
+  .palette-in input{flex:1;background:none;border:0;outline:0;
+    color:var(--text-main);font-size:14px}
+  #cmdList{max-height:288px;overflow-y:auto;padding:6px;font-size:12.5px}
+  .cmd-item{display:flex;justify-content:space-between;gap:12px;
+    padding:7px 10px;border-radius:7px;cursor:pointer;color:var(--text-main)}
+  .cmd-item:hover,.cmd-item.sel{background:var(--accent-soft)}
+  .cmd-item .hint{color:var(--text-dim);font-size:11px}
+  @media (max-width:900px){#sidebar{display:none}
+    #outPane{width:46%;min-width:220px}}
+</style></head>
+<body>
+<header class="top">
+  <div style="display:flex;align-items:center;gap:16px;min-width:0">
+    <div class="dots">
+      <span style="background:#ff5f57"></span>
+      <span style="background:#febc2e"></span>
+      <span style="background:#28c840"></span>
+    </div>
+    <nav class="menu">
+      <button class="brand">Pletha <b>Playground</b></button>
+      <button id="menuNew">文件</button>
+      <button id="menuSave">保存</button>
+      <button id="menuExt">扩展</button>
+    </nav>
+  </div>
+  <button id="cmdBtn" title="命令面板">
+    <span>搜索示例或命令…</span><kbd>Ctrl K</kbd>
+  </button>
+  <div class="top-right">
+    <button id="runBtn" title="编译并运行 (Ctrl+Enter)">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+      运行</button>
+    <button id="themeBtn" class="icon-btn" title="切换深色/浅色主题">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+    </button>
+  </div>
 </header>
-<main>
-  <textarea id="editor" spellcheck="false"></textarea>
-  <div id="side"><div id="status">one file, many languages, zero glue</div>
-  <div id="out"></div></div>
-</main>
+
+<div id="work">
+  <aside id="activity">
+    <div style="display:flex;flex-direction:column;width:100%">
+      <button class="activity-btn active" data-panel="explorer" title="资源管理器">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2z"/></svg></button>
+      <button class="activity-btn" data-panel="search" title="搜索">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></button>
+      <button class="activity-btn" data-panel="ext" title="工具链扩展">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M17.5 14v7m-3.5-3.5h7"/></svg></button>
+    </div>
+    <button class="activity-btn" id="paletteBtn" title="命令面板 (Ctrl+K)" style="width:100%">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+  </aside>
+
+  <aside id="sidebar">
+    <div class="panel on" id="panel-explorer">
+      <div class="side-head"><span>资源管理器</span>
+        <button id="newBtn" title="新建">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14m-7-7h14"/></svg>
+        </button></div>
+      <div id="folderPath" class="mono"></div>
+      <div id="folderList"></div>
+      <div class="side-actions">
+        <button id="openFolderBtn">打开文件夹</button>
+        <button id="openBtn">打开 .ple</button>
+        <button id="saveBtn">保存</button>
+      </div>
+      <input type="file" id="fileInput" accept=".ple,.txt" hidden>
+    </div>
+    <div class="panel" id="panel-search">
+      <div class="side-head"><span>在文件中搜索</span></div>
+      <div class="pad">
+        <input type="text" id="searchInput" placeholder="搜索当前代码…">
+        <div id="searchResults">输入关键词开始搜索…</div>
+      </div>
+    </div>
+    <div class="panel" id="panel-ext">
+      <div class="side-head"><span>工具链扩展</span>
+        <button id="extRefresh" title="刷新">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+        </button></div>
+      <div class="pad">
+        <div class="dim" style="margin-bottom:10px">核心不需要，按需下载</div>
+        <div id="extList" class="dim">加载中…</div>
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    <div id="upper">
+      <section id="editorCol">
+        <div id="tabs"><div class="tab"><span class="dot"></span>
+          <span id="tabName">chain.ple</span></div></div>
+        <div id="crumbs"><span>examples</span><span>›</span>
+          <span id="crumbName">chain.ple</span><span>·</span>
+          <span>一个文件 · 多种语言 · 零胶水</span></div>
+        <div id="toolbar">
+          <label>目标 <select id="target">
+            <option value="linux">Linux</option>
+            <option value="windows-x64">Windows x64 (.exe)</option>
+          </select></label>
+          <label>输出名 <input type="text" id="outName" value="app" size="8"></label>
+          <label><input type="checkbox" id="release" checked> release</label>
+          <label><input type="checkbox" id="guiSub"> GUI 子系统</label>
+          <label><input type="checkbox" id="autoDeps" checked> 自动依赖</label>
+          <select id="template" title="插入语言模板">
+            <option value="">＋ 插入语言块…</option>
+            <option value="c">C</option><option value="cpp">C++</option>
+            <option value="python">Python</option>
+            <option value="js">JavaScript</option>
+            <option value="lua">Lua</option><option value="zig">Zig</option>
+            <option value="rust">Rust</option><option value="go">Go</option>
+            <option value="csharp">C#</option>
+          </select>
+          <button class="tool-btn" id="checkBtn">✓ 检查</button>
+          <button class="tool-btn" id="buildBtn">编译</button>
+          <span id="dlBox"></span>
+        </div>
+        <div id="editorWrap">
+          <div id="gutter" class="mono">1</div>
+          <div id="codeBox">
+            <div id="activeLine"></div>
+            <pre id="hl" class="mono" aria-hidden="true"></pre>
+            <textarea id="editor" class="mono" spellcheck="false"
+              autocomplete="off" autocorrect="off" autocapitalize="off"
+              placeholder="在这里写 .ple 代码：多种语言写在一个文件里，ple_* 函数互相调用…"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <section id="outPane">
+        <div id="outHead">
+          <div class="left"><span class="live"></span><span>输出</span>
+            <span class="mono" style="font-size:11px;padding:2px 6px;border-radius:4px;background:var(--bg-surface);color:var(--text-muted)">127.0.0.1:8765</span>
+          </div>
+          <button id="clearOut" class="icon-btn" style="border:0;width:24px;height:24px" title="清空输出">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+          </button>
+        </div>
+        <div id="status">就绪。选一个示例，或直接写代码后点「运行」。</div>
+        <div id="out" class="mono"></div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<footer>
+  <div class="grp">
+    <span class="mono">pletha v0.22.0</span>
+    <span id="statusSaved" style="color:var(--green)">● 就绪</span>
+  </div>
+  <div class="grp mono">
+    <span id="statusCursor">Ln 1, Col 1</span>
+    <span>UTF-8</span>
+    <span id="statusLang">Pletha</span>
+  </div>
+</footer>
+
+<div id="palette">
+  <div class="palette-box">
+    <div class="palette-in">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="cmdInput" type="text" placeholder="输入示例名或命令…">
+      <kbd>ESC</kbd>
+    </div>
+    <div id="cmdList"></div>
+  </div>
+</div>
 <script>
 const $ = id => document.getElementById(id);
-async function loadExamples() {
-  const names = await (await fetch('/api/examples')).json();
-  $('example').innerHTML = names.map(n => `<option>${n}</option>`).join('');
-  $('example').onchange = async () => {
-    $('editor').value = await (await fetch('/api/example?name=' +
-      encodeURIComponent($('example').value))).text();
-  };
-  $('example').onchange();
+const editor = $('editor'), hl = $('hl'), gutter = $('gutter');
+$('target').value = "__DEFAULT_TARGET__";
+let filename = 'main.ple';
+let curPath = null;  // disk path when opened from folder browsing
+let exampleNames = [];
+
+/* ---------- syntax highlight overlay ---------- */
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+function highlight(src){
+  return esc(src).replace(
+    /(\/\/[^\n]*|#[^\n]*)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(@(?:lang|export|depend|end)\b[^\n]*)|\b(ple_[A-Za-z0-9_]+)\b|\b(\d+(?:\.\d+)?)\b/g,
+    (m, com, str, dir, ple, num) => {
+      if (com) return '<span class="tk-com">'+com+'</span>';
+      if (str) return '<span class="tk-str">'+str+'</span>';
+      if (dir) return dir.replace(/^(@\w+)(\s+)(\S+)?/,
+        (a,d,sp,lang)=>'<span class="tk-dir">'+d+'</span>'+sp+
+          (lang?'<span class="tk-lang">'+lang+'</span>':''));
+      if (ple) return '<span class="tk-ple">'+ple+'</span>';
+      if (num) return '<span class="tk-num">'+num+'</span>';
+      return m;
+    }) + '\n';
 }
-$('editor').addEventListener('keydown', e => {
+function syncEditor(){
+  hl.innerHTML = highlight(editor.value);
+  hl.scrollTop = editor.scrollTop; hl.scrollLeft = editor.scrollLeft;
+  const n = editor.value.split('\n').length;
+  gutter.textContent = Array.from({length:n},(_,i)=>i+1).join('\n');
+  gutter.scrollTop = editor.scrollTop;
+  updateCursor();
+}
+function updateCursor(){
+  const pos = editor.selectionStart || 0;
+  const before = editor.value.slice(0, pos);
+  const line = before.split('\n').length;
+  const col = pos - before.lastIndexOf('\n');
+  $('statusCursor').textContent = 'Ln ' + line + ', Col ' + col;
+  const lh = 13.5 * 1.65;
+  $('activeLine').style.top =
+    (12 + (line - 1) * lh - editor.scrollTop) + 'px';
+}
+editor.addEventListener('input', syncEditor);
+editor.addEventListener('scroll', syncEditor);
+editor.addEventListener('click', updateCursor);
+editor.addEventListener('keyup', updateCursor);
+editor.addEventListener('keydown', e => {
   if (e.key === 'Tab') { e.preventDefault();
     document.execCommand('insertText', false, '    '); }
+  if ((e.ctrlKey||e.metaKey) && e.key === 's') { e.preventDefault(); saveFile(); }
+  if ((e.ctrlKey||e.metaKey) && e.key === 'Enter') { e.preventDefault(); act('run'); }
 });
-async function act(action) {
-  $('status').textContent = action + '…'; $('out').textContent = '';
-  const r = await (await fetch('/api/action', {method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({action, source: $('editor').value,
-      target: $('target').value, release: $('release').checked})})).json();
-  if (!r.ok) {
-    $('status').innerHTML = '<span class="err">✗ error' +
-      (r.error.line ? ' at line ' + r.error.line : '') + '</span>';
-    $('out').innerHTML = '<span class="err"></span>';
-    $('out').firstChild.textContent = r.error.message;
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey||e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault(); openPalette();
+  }
+  if (e.key === 'Escape') closePalette();
+});
+
+/* ---------- sidebar panels / theme ---------- */
+function switchPanel(name){
+  document.querySelectorAll('.activity-btn[data-panel]').forEach(b =>
+    b.classList.toggle('active', b.dataset.panel === name));
+  document.querySelectorAll('.panel').forEach(p =>
+    p.classList.toggle('on', p.id === 'panel-' + name));
+  if (name === 'search') $('searchInput').focus();
+}
+document.querySelectorAll('.activity-btn[data-panel]').forEach(b =>
+  b.onclick = () => switchPanel(b.dataset.panel));
+$('menuExt').onclick = () => switchPanel('ext');
+$('themeBtn').onclick = () => {
+  const el = document.documentElement;
+  el.classList.toggle('light');
+  el.classList.toggle('dark');
+};
+$('clearOut').onclick = () => { $('out').textContent = ''; };
+
+/* ---------- in-file search ---------- */
+$('searchInput').addEventListener('input', e => {
+  const q = e.target.value.trim();
+  const box = $('searchResults');
+  if (!q) { box.textContent = '输入关键词开始搜索…'; return; }
+  const hits = [];
+  editor.value.split('\n').forEach((line, i) => {
+    if (line.includes(q)) hits.push({line: i + 1, text: line.trim()});
+  });
+  box.innerHTML = hits.length
+    ? hits.map(h => `<div class="hit mono" data-line="${h.line}">` +
+        `${h.line}: ${esc(h.text)}</div>`).join('')
+    : '无匹配';
+  box.querySelectorAll('.hit').forEach(el => el.onclick = () => {
+    const lines = editor.value.split('\n');
+    const target = +el.dataset.line;
+    let pos = 0;
+    for (let i = 0; i < target - 1; i++) pos += lines[i].length + 1;
+    editor.focus();
+    editor.setSelectionRange(pos, pos + lines[target - 1].length);
+    editor.scrollTop = Math.max(0, (target - 3) * 13.5 * 1.65);
+    syncEditor();
+  });
+});
+
+/* ---------- file new/open/save ---------- */
+const STARTER = `@export c int ple_add(int a, int b)
+@export python int ple_square(int x)
+
+@lang c
+int ple_add(int a, int b) { return a + b; }
+@end
+
+@lang python
+def ple_square(x):
+    return x * x
+@end
+
+@lang cpp
+#include <iostream>
+int main() {
+    std::cout << ple_add(20, 22) << " " << ple_square(9) << "\\n";
+}
+@end
+`;
+function setFile(name, text, path){
+  filename = name;
+  curPath = path || null;
+  $('tabName').textContent = name;
+  $('crumbName').textContent = name;
+  editor.value = text;
+  document.querySelectorAll('.file-item').forEach(el =>
+    el.classList.toggle('active', el.dataset.name === name));
+  syncEditor();
+}
+function newFile(){ setFile('main.ple', STARTER); setStatus('新建文件'); }
+$('newBtn').onclick = newFile;
+$('menuNew').onclick = newFile;
+$('openBtn').onclick = () => $('fileInput').click();
+$('fileInput').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  setFile(f.name, await f.text());
+  setStatus('已打开 ' + f.name);
+};
+async function saveFile(){
+  if (curPath) {
+    const r = await (await fetch('/api/savefile', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({path: curPath, content: editor.value})})).json();
+    setStatus(r.ok ? '<span class="ok">✓ 已保存到 ' + esc(r.path) + '</span>'
+                   : '<span class="err">✗ 保存失败: ' + esc(r.error) + '</span>');
     return;
   }
-  let s = '✓ ' + r.languages.join(' + ');
-  if (r.size_bytes) s += ' → ' + (r.size_bytes/1024).toFixed(1) + ' KB';
-  if (r.run_exit_code !== undefined) s += ' · exit ' + r.run_exit_code;
-  $('status').innerHTML = '<span class="ok">' + s + '</span>';
-  $('out').textContent = r.stdout ||
-    (action === 'check' ? r.exports.map(e =>
-      `@export ${e.lang} ${e.ret} ${e.name}(` +
-      e.params.map(p => p.type + ' ' + p.name).join(', ') + ')').join('\\n')
-      : 'build ok');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([editor.value],
+    {type:'text/plain;charset=utf-8'}));
+  a.download = filename.endsWith('.ple') ? filename : filename + '.ple';
+  a.click(); URL.revokeObjectURL(a.href);
 }
+$('saveBtn').onclick = saveFile;
+$('menuSave').onclick = saveFile;
+
+/* ---------- language templates ---------- */
+const TEMPLATES = {
+c: `@lang c
+int ple_from_c(int x) { return x + 1; }
+@end
+`,
+cpp: `@lang cpp
+#include <iostream>
+int ple_from_cpp(int x) { return x * 2; }
+@end
+`,
+python: `@lang python
+def ple_from_python(x):
+    return x * x
+@end
+`,
+js: `@lang js
+function ple_from_js(x) { return x + 100; }
+@end
+`,
+lua: `@lang lua
+function ple_from_lua(x) return x - 1 end
+@end
+`,
+zig: `@lang zig
+export fn ple_from_zig(x: i32) i32 { return x + 7; }
+@end
+`,
+rust: `@lang rust
+#[no_mangle]
+pub extern "C" fn ple_from_rust(x: i32) -> i32 { x + 8 }
+@end
+`,
+go: `@lang go
+//export ple_from_go
+func ple_from_go(x C.int) C.int { return x + 9 }
+@end
+`,
+csharp: `@lang csharp
+using System;
+public static class PlethaCs {
+    [System.Runtime.InteropServices.UnmanagedCallersOnly(EntryPoint = "ple_from_csharp")]
+    public static int FromCSharp(int x) => x + 10;
+}
+@end
+`};
+function insertTemplate(key){
+  const t = TEMPLATES[key]; if (!t) return;
+  editor.focus();
+  const pos = editor.selectionStart;
+  const before = editor.value.slice(0, pos);
+  const sep = before && !before.endsWith('\n\n') ? '\n' : '';
+  document.execCommand('insertText', false, sep + t);
+  syncEditor();
+}
+$('template').onchange = e => {
+  insertTemplate(e.target.value); e.target.value = '';
+};
+
+/* ---------- folder browsing (this machine) ---------- */
+let curDir = '';
+async function loadFolder(path){
+  const r = await (await fetch('/api/listdir?path=' +
+    encodeURIComponent(path || ''))).json();
+  if (!r.ok) { setStatus('<span class="err">✗ 打不开文件夹: ' +
+    esc(r.error || path) + '</span>'); return; }
+  curDir = r.path;
+  $('folderPath').textContent = r.path;
+  const sep = r.path.includes('\\') ? '\\' : '/';
+  const join = name => r.path.replace(/[\\/]+$/, '') + sep + name;
+  let html = '';
+  if (r.parent)
+    html += `<div class="file-item" data-dir="${esc(r.parent)}">` +
+      `<span class="fdot"></span>..</div>`;
+  html += r.dirs.map(d =>
+    `<div class="file-item" data-dir="${esc(join(d))}">` +
+    `<span class="fdot"></span>${esc(d)}/</div>`).join('');
+  html += r.files.map(f => f.binary
+    ? `<div class="file-item dimfile"><span class="dot" ` +
+      `style="background:var(--text-dim)"></span>${esc(f.name)}</div>`
+    : `<div class="file-item" data-file="${esc(join(f.name))}" ` +
+      `data-name="${esc(f.name)}"><span class="dot"` +
+      (f.ple ? '' : ' style="background:var(--cyan)"') +
+      `></span>${esc(f.name)}</div>`
+  ).join('');
+  $('folderList').innerHTML = html ||
+    '<div class="dim" style="padding:4px 8px">空文件夹</div>';
+  $('folderList').querySelectorAll('[data-dir]').forEach(el =>
+    el.onclick = () => loadFolder(el.dataset.dir));
+  $('folderList').querySelectorAll('[data-file]').forEach(el =>
+    el.onclick = async () => {
+      const resp = await fetch('/api/readfile?path=' +
+        encodeURIComponent(el.dataset.file));
+      if (!resp.ok) {
+        setStatus('<span class="err">✗ 这是二进制文件，不能编辑: ' +
+          esc(el.dataset.name) + '</span>');
+        return;
+      }
+      setFile(el.dataset.name, await resp.text(), el.dataset.file);
+      setStatus('已打开 ' + el.dataset.file + '（保存将写回原文件）');
+    });
+}
+$('openFolderBtn').onclick = () => {
+  const p = prompt('输入文件夹路径（本机）:', curDir || '');
+  if (p) loadFolder(p);
+};
+
+/* ---------- examples ---------- */
+async function openExample(name){
+  const text = await (await fetch('/api/example?name=' +
+    encodeURIComponent(name))).text();
+  setFile(name, text);
+}
+async function loadExamples(){
+  // No example list in the sidebar (folder browsing covers it);
+  // still open chain.ple by default and feed the command palette.
+  exampleNames = await (await fetch('/api/examples')).json();
+  if (exampleNames.length) openExample(exampleNames[0]);
+  else setFile('main.ple', STARTER);
+}
+
+/* ---------- command palette ---------- */
+function paletteItems(){
+  const cmds = [
+    {label:'编译并运行', hint:'Ctrl+Enter', run:() => act('run')},
+    {label:'编译', hint:'build', run:() => act('build')},
+    {label:'检查', hint:'check', run:() => act('check')},
+    {label:'新建文件', hint:'new', run:newFile},
+    {label:'保存 .ple', hint:'Ctrl+S', run:saveFile},
+    {label:'打开 .ple', hint:'open', run:() => $('fileInput').click()},
+    {label:'打开文件夹', hint:'folder',
+     run:() => $('openFolderBtn').click()},
+    {label:'工具链扩展', hint:'ext', run:() => switchPanel('ext')},
+    {label:'切换深色/浅色主题', hint:'theme',
+     run:() => $('themeBtn').click()},
+  ];
+  Object.keys(TEMPLATES).forEach(k => cmds.push({
+    label:'插入 ' + k + ' 语言块', hint:'template',
+    run:() => insertTemplate(k)}));
+  exampleNames.forEach(n => cmds.push({
+    label:n, hint:'示例', run:() => openExample(n)}));
+  return cmds;
+}
+function renderPalette(q){
+  const items = paletteItems().filter(it =>
+    !q || it.label.toLowerCase().includes(q.toLowerCase()));
+  $('cmdList').innerHTML = items.map((it, i) =>
+    `<div class="cmd-item${i===0?' sel':''}" data-i="${i}">` +
+    `<span>${esc(it.label)}</span><span class="hint">${it.hint}</span></div>`
+  ).join('') || '<div class="cmd-item">无匹配命令</div>';
+  $('cmdList').querySelectorAll('.cmd-item[data-i]').forEach(el =>
+    el.onclick = () => { closePalette(); items[+el.dataset.i].run(); });
+  $('cmdInput').onkeydown = e => {
+    if (e.key === 'Enter' && items.length) {
+      closePalette(); items[0].run();
+    }
+  };
+}
+function openPalette(){
+  $('palette').classList.add('on');
+  $('cmdInput').value = '';
+  renderPalette('');
+  $('cmdInput').focus();
+}
+function closePalette(){ $('palette').classList.remove('on'); }
+$('cmdBtn').onclick = openPalette;
+$('paletteBtn').onclick = openPalette;
+$('palette').addEventListener('click', e => {
+  if (e.target === $('palette')) closePalette();
+});
+$('cmdInput').addEventListener('input', e => renderPalette(e.target.value));
+
+/* ---------- check / build / run ---------- */
+function setStatus(html){ $('status').innerHTML = html; }
+function fmtSize(b){ return b >= 1048576 ? (b/1048576).toFixed(2)+' MB'
+                                          : (b/1024).toFixed(1)+' KB'; }
+async function act(action){
+  const btns = [$('checkBtn'), $('buildBtn'), $('runBtn')];
+  btns.forEach(b=>b.disabled=true);
+  $('statusSaved').textContent = '● ' +
+    {check:'检查中', build:'编译中', run:'运行中'}[action];
+  setStatus({check:'检查中…',build:'编译中…（首次可能下载工具链，请稍等）',
+             run:'编译并运行中…（首次可能下载工具链，请稍等）'}[action]);
+  $('out').textContent = ''; $('dlBox').innerHTML = '';
+  try {
+    const r = await (await fetch('/api/action', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({action, source: editor.value, filename,
+        target: $('target').value, release: $('release').checked,
+        gui: $('guiSub').checked, auto_deps: $('autoDeps').checked,
+        output_name: $('outName').value})})).json();
+    if (!r.ok) {
+      setStatus('<span class="err">✗ 出错' +
+        (r.error && r.error.line ? '（第 ' + r.error.line + ' 行）' : '') +
+        '</span>');
+      $('out').innerHTML = '<span class="err"></span>';
+      $('out').firstChild.textContent =
+        (r.error ? r.error.message : '未知错误') +
+        (r.log ? '\n\n--- 编译日志 ---\n' + r.log : '');
+      return;
+    }
+    let s = '<span class="ok">✓ ' + (r.languages||[]).join(' + ') + '</span>';
+    if (r.size_bytes) s += ' → ' + fmtSize(r.size_bytes);
+    if (r.run_exit_code !== undefined && r.run_exit_code !== null)
+      s += ' · 退出码 ' + r.run_exit_code;
+    if (r.auto_dependencies && r.auto_dependencies.length)
+      s += ' · 自动依赖: ' + r.auto_dependencies.join(', ');
+    setStatus(s);
+    let text = '';
+    if (action === 'check')
+      text = '检查通过。跨语言接口：\n' + (r.exports||[]).map(e =>
+        `@export ${e.lang} ${e.ret} ${e.name}(` +
+        e.params.map(p=>p.type+' '+p.name).join(', ') + ')').join('\n');
+    if (r.stdout) text += (text?'\n\n':'') + r.stdout;
+    if (r.stderr) text += '\n[stderr]\n' + r.stderr;
+    if (!text && action !== 'check') text = '编译成功。';
+    if (r.log) text += '\n\n--- 编译日志 ---\n' + r.log;
+    $('out').textContent = text;
+    if (r.output_path)
+      $('out').textContent += '\n\n产物位置: ' + r.output_path;
+    if (r.download)
+      $('dlBox').innerHTML = '<a class="dl" href="/api/download">⬇ 下载 ' +
+        r.download + '</a>';
+  } catch (e) {
+    setStatus('<span class="err">✗ 请求失败</span>');
+    $('out').textContent = String(e);
+  } finally {
+    btns.forEach(b=>b.disabled=false);
+    $('statusSaved').textContent = '● 就绪';
+  }
+}
+$('checkBtn').onclick = () => act('check');
+$('buildBtn').onclick = () => act('build');
+$('runBtn').onclick = () => act('run');
+
+/* ---------- extensions ---------- */
+async function loadExt(){
+  $('extList').textContent = '加载中…';
+  try {
+    const exts = await (await fetch('/api/ext')).json();
+    $('extList').innerHTML = exts.map(x => {
+      const ready = x.state.startsWith('installed') ||
+                    x.state.startsWith('available');
+      return `<div class="ext"><div class="row"><b>${x.name}</b>
+        <span class="state ${ready?'ok':''}">${
+          ready ? '✓ 已就绪' : '未安装'}</span></div>
+        <div class="desc">${x.desc}（${x.size}）</div>
+        ${ready ? '' : `<div class="row" style="margin-top:8px"><span></span>
+          <button data-ext="${x.name}">安装</button></div>`}
+        </div>`;
+    }).join('') || '<span class="dim">无扩展信息</span>';
+    document.querySelectorAll('[data-ext]').forEach(b =>
+      b.onclick = () => installExt(b));
+  } catch(e){ $('extList').textContent = '扩展列表加载失败: ' + e; }
+}
+async function installExt(btn){
+  const name = btn.dataset.ext;
+  btn.disabled = true; btn.textContent = '安装中…（可能几分钟）';
+  try {
+    const r = await (await fetch('/api/ext/install', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name})})).json();
+    $('out').textContent = r.output || (r.ok ? '安装完成' : '安装失败');
+    setStatus(r.ok ? '<span class="ok">✓ 扩展 ' + name + ' 已就绪</span>'
+                   : '<span class="err">✗ 扩展 ' + name + ' 安装失败</span>');
+  } catch(e){ $('out').textContent = String(e); }
+  loadExt();
+}
+$('extRefresh').onclick = loadExt;
+
 loadExamples();
-</script></body></html>"""
+loadFolder('');
+loadExt();
+syncEditor();
+</script></body></html>
+"""
 
 
-def run_pletha(action: str, source: str, target: str, release: bool) -> dict:
+def find_examples() -> list[str]:
+    found = {}
+    for base in (HERE, HERE / "examples"):
+        if base.is_dir():
+            for f in sorted(base.glob("*.ple")):
+                found.setdefault(f.name, f)
+    ordered = [n for n in EXAMPLE_ORDER if n in found]
+    ordered += [n for n in sorted(found) if n not in ordered]
+    return ordered
+
+
+def example_path(name: str) -> Path | None:
+    name = Path(name).name
+    for base in (HERE, HERE / "examples"):
+        f = base / name
+        if f.suffix == ".ple" and f.is_file():
+            return f
+    return None
+
+
+def list_dir(path: str) -> dict:
+    """List a folder on this machine for the explorer panel.
+
+    Folders first, then .ple files; other files are shown dimmed so
+    the user sees the real folder contents. Localhost-only server.
+    """
+    base = Path(path).expanduser() if path else HERE
+    try:
+        base = base.resolve()
+        entries = list(base.iterdir())
+    except OSError as exc:
+        return {"ok": False, "error": str(exc), "path": str(base)}
+    dirs = sorted((e for e in entries if e.is_dir()),
+                  key=lambda e: e.name.lower())
+    files = sorted((e for e in entries if e.is_file()),
+                   key=lambda e: (e.suffix.lower() != ".ple",
+                                  e.name.lower()))
+    return {
+        "ok": True,
+        "path": str(base),
+        "parent": str(base.parent) if base.parent != base else None,
+        "dirs": [e.name for e in dirs if not e.name.startswith(".")],
+        "files": [{"name": e.name,
+                   "ple": e.suffix.lower() == ".ple",
+                   "binary": e.suffix.lower() in (
+                       ".exe", ".dll", ".a", ".o", ".obj", ".lib",
+                       ".png", ".jpg", ".jpeg", ".gif", ".ico",
+                       ".zip", ".gz", ".tar", ".pdf", ".pyc")}
+                  for e in files],
+    }
+
+
+def run_pletha(req: dict) -> dict:
+    action = req.get("action", "check")
+    target = req.get("target", DEFAULT_TARGET)
+    if target not in ("linux", "windows-x64"):
+        target = DEFAULT_TARGET
+    out_name = Path(str(req.get("output_name") or "app")).name or "app"
+    if target == "windows-x64" and not out_name.lower().endswith(".exe"):
+        out_name += ".exe"
+    suffix = Path(str(req.get("filename") or "main.ple")).suffix.lower()
+    if suffix not in (".ple", ".c", ".cpp", ".cc", ".cxx", ".s", ".py",
+                      ".js", ".mjs", ".lua", ".zig", ".rs", ".go", ".cs"):
+        suffix = ".ple"
     with tempfile.TemporaryDirectory(prefix="pletha-gui-") as td:
-        src = Path(td) / "main.ple"
-        src.write_text(source, encoding="utf-8")
+        src = Path(td) / ("main" + suffix)
+        src.write_text(req.get("source", ""), encoding="utf-8")
+        out = Path(td) / out_name
         cmd = [sys.executable, str(HERE / "pletha"), str(src),
-               "--json", "--auto-deps", "--target", target]
+               "--json", "--target", target]
+        if req.get("auto_deps", True):
+            cmd.append("--auto-deps")
         if action == "check":
             cmd.append("--check")
         else:
-            cmd += ["-o", str(Path(td) / "app")]
-            if release:
+            cmd += ["-o", str(out)]
+            if req.get("release", True):
                 cmd.append("--release")
+            if req.get("gui") and target == "windows-x64":
+                cmd.append("--gui")
             if action == "run":
                 cmd.append("--run")
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=180)
-            return json.loads(proc.stdout)
+                                  timeout=600)
         except subprocess.TimeoutExpired:
-            return {"ok": False, "error": {"message": "timeout", "line": None}}
-        except json.JSONDecodeError:
             return {"ok": False, "error": {
-                "message": proc.stdout + proc.stderr, "line": None}}
+                "message": "编译超时（600 秒）", "line": None}}
+        try:
+            # Linker notes can precede the JSON on stdout; skip to it.
+            start = proc.stdout.index("{")
+            result = json.loads(proc.stdout[start:])
+        except (json.JSONDecodeError, ValueError):
+            return {"ok": False, "error": {
+                "message": (proc.stdout + proc.stderr).strip()
+                           or "编译器无输出", "line": None}}
+        if result.get("ok") and action != "check" and out.is_file():
+            ARTIFACT_DIR.mkdir(exist_ok=True)
+            dest = ARTIFACT_DIR / out_name
+            shutil.copy2(out, dest)
+            # Python DLL copied next to the exe by the driver, if any.
+            for dll in Path(td).glob("python*.dll"):
+                shutil.copy2(dll, ARTIFACT_DIR / dll.name)
+            ARTIFACT.update(path=str(dest), name=out_name)
+            result["download"] = out_name
+            result["output_path"] = str(dest)
+        return result
+
+
+def ext_list() -> list[dict]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "pletha"), "ext", "list"],
+            capture_output=True, text=True, timeout=60)
+        text = proc.stdout
+    except Exception as exc:  # noqa: BLE001
+        return [{"name": "?", "desc": str(exc), "size": "",
+                 "state": "error"}]
+    exts = []
+    for line in text.splitlines():
+        m = re.match(r"\s{2}(\S+)\s+(.*?)\s*(~\d+ MB download)\s+(.*)$",
+                     line)
+        if m:
+            exts.append({"name": m.group(1), "desc": m.group(2).strip(),
+                         "size": m.group(3), "state": m.group(4).strip()})
+    return exts
+
+
+def ext_install(name: str) -> dict:
+    if name not in {e["name"] for e in ext_list()}:
+        return {"ok": False, "output": f"未知扩展: {name}"}
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "pletha"), "ext", "install", name],
+            capture_output=True, text=True, timeout=900)
+        return {"ok": proc.returncode == 0,
+                "output": (proc.stdout + proc.stderr).strip()}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "output": "安装超时（900 秒）"}
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # quiet
         pass
 
-    def send_body(self, body: bytes, ctype: str):
+    def send_body(self, body: bytes, ctype: str, extra=None):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        # Never let the browser cache the page: a stale cached GUI
+        # once kept showing a fixed layout bug after an update.
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
+    def send_json(self, obj):
+        self.send_body(json.dumps(obj, ensure_ascii=False).encode(),
+                       "application/json; charset=utf-8")
+
     def do_GET(self):
-        if self.path == "/":
-            self.send_body(PAGE.encode(), "text/html; charset=utf-8")
-        elif self.path == "/api/examples":
-            names = [n for n in EXAMPLES if (HERE / n).exists()]
-            self.send_body(json.dumps(names).encode(), "application/json")
-        elif self.path.startswith("/api/example?name="):
-            name = Path(self.path.split("=", 1)[1]).name
-            f = HERE / name
-            self.send_body(f.read_bytes() if f.suffix == ".ple" and f.exists()
-                           else b"", "text/plain; charset=utf-8")
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            page = PAGE.replace("__DEFAULT_TARGET__", DEFAULT_TARGET)
+            self.send_body(page.encode(), "text/html; charset=utf-8")
+        elif parsed.path == "/api/examples":
+            self.send_json(find_examples())
+        elif parsed.path == "/api/example":
+            name = parse_qs(parsed.query).get("name", [""])[0]
+            f = example_path(name)
+            self.send_body(f.read_bytes() if f else b"",
+                           "text/plain; charset=utf-8")
+        elif parsed.path == "/api/listdir":
+            q = parse_qs(parsed.query).get("path", [""])[0]
+            self.send_json(list_dir(q))
+        elif parsed.path == "/api/readfile":
+            q = parse_qs(parsed.query).get("path", [""])[0]
+            f = Path(q).expanduser()
+            data = f.read_bytes() if f.is_file() else None
+            if data is not None and len(data) <= 2_000_000 \
+                    and b"\x00" not in data:
+                self.send_body(data, "text/plain; charset=utf-8")
+            else:
+                self.send_response(415); self.end_headers()
+        elif parsed.path == "/api/ext":
+            self.send_json(ext_list())
+        elif parsed.path == "/api/download":
+            path = ARTIFACT.get("path")
+            if path and Path(path).is_file():
+                self.send_body(Path(path).read_bytes(),
+                               "application/octet-stream", {
+                                   "Content-Disposition":
+                                   f'attachment; filename="{ARTIFACT["name"]}"'})
+            else:
+                self.send_response(404); self.end_headers()
         else:
             self.send_response(404); self.end_headers()
 
     def do_POST(self):
-        if self.path != "/api/action":
-            self.send_response(404); self.end_headers(); return
         length = int(self.headers.get("Content-Length", 0))
-        req = json.loads(self.rfile.read(length) or b"{}")
-        result = run_pletha(req.get("action", "check"),
-                            req.get("source", ""),
-                            req.get("target", "linux"),
-                            bool(req.get("release")))
-        self.send_body(json.dumps(result, ensure_ascii=False).encode(),
-                       "application/json")
+        try:
+            req = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            req = {}
+        if self.path == "/api/savefile":
+            f = Path(str(req.get("path", ""))).expanduser()
+            try:
+                f.write_text(str(req.get("content", "")), encoding="utf-8")
+                self.send_json({"ok": True, "path": str(f)})
+            except OSError as exc:
+                self.send_json({"ok": False, "error": str(exc)})
+        elif self.path == "/api/action":
+            self.send_json(run_pletha(req))
+        elif self.path == "/api/ext/install":
+            self.send_json(ext_install(str(req.get("name", ""))))
+        else:
+            self.send_response(404); self.end_headers()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Pletha Playground (web GUI)")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-open", action="store_true",
+                    help="do not open the browser automatically")
     args = ap.parse_args()
-    print(f"Pletha Playground: http://127.0.0.1:{args.port}  (Ctrl+C to stop)")
-    HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"Pletha Playground: {url}  (Ctrl+C to stop)", flush=True)
+    if not args.no_open:
+        threading.Timer(0.6, webbrowser.open, args=(url,)).start()
+    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
